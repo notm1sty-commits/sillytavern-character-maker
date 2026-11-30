@@ -344,3 +344,11 @@
     margin-top: 6px;
     opacity: 0.85;
 }
+
+.cm-note {
+    align-self: flex-start;
+    max-width: 85%;
+    background: rgba(100, 150, 255, 0.10);
+    border: 1px solid rgba(100, 150, 255, 0.35);
+    white-space: pre-wrap;
+}

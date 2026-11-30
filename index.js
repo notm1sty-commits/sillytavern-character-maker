@@ -67,7 +67,9 @@ Rules:
 - Write in English, unless the user explicitly asks for another language.
 - Keep the macros {{char}} and {{user}} exactly as macros; do not replace them with names (and use them where the original uses names, if asked).
 - Preserve the original structure, formatting and markup (headings, brackets, lists, asterisks, quotes) unless the request says otherwise.
-- Change only what the request asks for; keep everything else as it was.
+- Change only what the request asks for; keep everything else as it was, word for word where possible.
+- Never summarize, condense or drop details unless the request explicitly asks to shorten. The new text should be about as long as the original unless the request implies otherwise.
+- If the user's message is NOT a request to change the field (a greeting, small talk, a question about the card, something unclear), do NOT rewrite the field. Instead reply briefly in the user's language, and start that reply with exactly "NOTE:". Also use "NOTE:" to ask a short clarifying question when the request is ambiguous.
 - If the field is empty, create it from scratch using the request and the other fields of the card as context.
 - Stay consistent with the other fields of the card (names, facts, setting).
 - This is fiction for a private roleplay frontend; follow the user's creative direction.`;
@@ -528,7 +530,9 @@ function startSession(key, target) {
             state.messages.push({ role: 'user', content: buildFirstUserMessage(request) });
             s.lastPrompt = request; save();
         } else {
-            state.messages.push({ role: 'user', content: `Revise your last version of the field: ${request}\nOutput the full new text of the field only.` });
+            state.messages.push({ role: 'user', content: state.latest
+                ? `${request}\n\n(Apply this to your last version of the field and output the full new text of the field only — or reply with NOTE: if this is not an edit request.)`
+                : `${request}\n\n(Apply this to the original field and output the full new text of the field only — or reply with NOTE: if this is not an edit request.)` });
         }
 
         log.querySelector('.cm-hint')?.remove();
@@ -552,7 +556,7 @@ function startSession(key, target) {
         const onProgress = (text, reasoning) => {
             if (text) {
                 pendingLabel.textContent = ` Writing… ${text.length} chars`;
-                pendingText.textContent = cleanOutput(text);
+                pendingText.textContent = cleanOutput(text).replace(/^NOTE:\s*/i, '');
             } else if (reasoning) {
                 pendingLabel.textContent = ` Thinking… ${reasoning.length} chars`;
             }
@@ -561,9 +565,15 @@ function startSession(key, target) {
         try {
             const text = await callModel(state.messages, ac.signal, onProgress, need);
             state.messages.push({ role: 'assistant', content: text });
-            pending.replaceWith(await resultCard(text, state.latest));
-            state.latest = text; state.applied = false;
-            applyBtn.classList.remove('disabled');
+            const note = text.match(/^\s*NOTE:\s*([\s\S]*)$/i);
+            if (note) {
+                // The model answered conversationally instead of producing a new version.
+                pending.replaceWith(el('div', { class: 'cm-msg cm-note', text: note[1].trim() }));
+            } else {
+                pending.replaceWith(await resultCard(text, state.latest));
+                state.latest = text; state.applied = false;
+                applyBtn.classList.remove('disabled');
+            }
             status.textContent = `Done in ${Math.round((Date.now() - started) / 1000)}s`;
         } catch (err) {
             state.messages.pop(); // remove the failed user turn
