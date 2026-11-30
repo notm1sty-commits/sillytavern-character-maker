@@ -83,7 +83,7 @@ const DEFAULT_QUICK = [
 
 const DEFAULTS = {
     profileId: '',
-    maxTokens: 6000,
+    maxTokens: 8000,
     includeContext: true,
     systemPrompt: '',
     fieldGuides: {},
@@ -207,7 +207,16 @@ function charName() {
 // LLM
 // --------------------------------------------------------------------------------------------
 
-async function callModel(messages, signal) {
+/**
+ * Sends the conversation to the selected profile. Streams when possible so the user sees
+ * progress; falls back to a plain request (and then to a request without the profile's
+ * preset) if the provider rejects it.
+ * @param {Array} messages
+ * @param {AbortSignal} signal
+ * @param {(text: string, reasoning: string) => void} [onProgress]
+ * @param {number} [minTokens] response budget needed for this field
+ */
+async function callModel(messages, signal, onProgress, minTokens = 0) {
     const s = settings();
     const c = ctx();
     const Svc = c.ConnectionManagerRequestService;
@@ -215,22 +224,38 @@ async function callModel(messages, signal) {
     if (!profiles().some(p => p.id === s.profileId)) throw new Error('The selected connection profile no longer exists. Choose another one in Extensions → Character Maker.');
     if (!Svc) throw new Error('Connection Manager is not available.');
 
-    const maxTokens = Number(s.maxTokens) || 6000;
-    const opts = { stream: false, signal, extractData: true, includePreset: true, includeInstruct: true };
-    let res;
-    try {
-        res = await Svc.sendRequest(s.profileId, messages, maxTokens, opts);
-    } catch (err) {
-        if (signal?.aborted) throw err;
-        // Some presets carry settings the provider rejects (e.g. an unsupported reasoning effort).
-        // Retry once without the profile's preset before giving up.
-        console.warn(LOG, 'Request with preset failed, retrying without preset:', err);
-        res = await Svc.sendRequest(s.profileId, messages, maxTokens, { ...opts, includePreset: false });
+    const maxTokens = Math.min(64000, Math.max(Number(s.maxTokens) || 6000, minTokens));
+    const base = { signal, extractData: true, includePreset: true, includeInstruct: true };
+
+    const attempts = [
+        { ...base, stream: true },
+        { ...base, stream: false },
+        { ...base, stream: false, includePreset: false },
+    ];
+    let lastErr;
+    for (const opts of attempts) {
+        try {
+            const res = await Svc.sendRequest(s.profileId, messages, maxTokens, opts);
+            let content = '';
+            if (typeof res === 'function') {
+                for await (const chunk of res()) {
+                    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+                    content = chunk?.text ?? content;
+                    onProgress?.(content, chunk?.state?.reasoning ?? '');
+                }
+            } else {
+                content = typeof res === 'string' ? res : (res?.content ?? '');
+            }
+            const out = cleanOutput(content);
+            if (!out) throw new Error('The model returned an empty answer (it may have spent all tokens on reasoning — raise Max tokens).');
+            return out;
+        } catch (err) {
+            if (signal?.aborted || err?.name === 'AbortError') throw err;
+            lastErr = err;
+            console.warn(LOG, `Request failed (stream=${opts.stream}, preset=${opts.includePreset}), trying the next way:`, err);
+        }
     }
-    const content = typeof res === 'string' ? res : (res?.content ?? '');
-    const out = cleanOutput(content);
-    if (!out) throw new Error('The model returned an empty answer (it may have spent all tokens on reasoning — raise Max tokens).');
-    return out;
+    throw lastErr;
 }
 
 // --------------------------------------------------------------------------------------------
@@ -473,7 +498,7 @@ function startSession(key, target) {
         sendBtn.classList.toggle('cm-hidden', b);
         stopBtn.classList.toggle('cm-hidden', !b);
         input.disabled = b;
-        status.textContent = b ? 'Generating…' : status.textContent;
+        if (b) status.textContent = 'Generating…';
         status.classList.toggle('cm-working', b);
     }
 
@@ -509,15 +534,32 @@ function startSession(key, target) {
         log.querySelector('.cm-hint')?.remove();
         log.append(el('div', { class: 'cm-msg cm-user', text: request }));
         input.value = ''; autoGrow();
-        const pending = el('div', { class: 'cm-msg cm-bot cm-pending' }, el('i', { class: 'fa-solid fa-spinner fa-spin' }), ' Writing…');
+        const pendingLabel = el('span', { text: ' Waiting for the model…' });
+        const pendingText = el('div', { class: 'cm-text cm-stream' });
+        const pending = el('div', { class: 'cm-msg cm-bot cm-pending' },
+            el('div', {}, el('i', { class: 'fa-solid fa-spinner fa-spin' }), pendingLabel), pendingText);
         log.append(pending); scrollDown();
 
         const ac = new AbortController();
         state.abort = ac; openModal.abort = ac;
         setBusy(true);
         const started = Date.now();
+        const timer = setInterval(() => { status.textContent = `Generating… ${Math.round((Date.now() - started) / 1000)}s`; }, 1000);
+        const lastText = state.latest ?? original;
+        const need = Math.ceil((await countTokens(lastText)) * 1.5) + 3000;
+        let follow = true;
+        log.addEventListener('scroll', () => { follow = log.scrollTop + log.clientHeight >= log.scrollHeight - 40; }, { passive: true });
+        const onProgress = (text, reasoning) => {
+            if (text) {
+                pendingLabel.textContent = ` Writing… ${text.length} chars`;
+                pendingText.textContent = cleanOutput(text);
+            } else if (reasoning) {
+                pendingLabel.textContent = ` Thinking… ${reasoning.length} chars`;
+            }
+            if (follow) scrollDown();
+        };
         try {
-            const text = await callModel(state.messages, ac.signal);
+            const text = await callModel(state.messages, ac.signal, onProgress, need);
             state.messages.push({ role: 'assistant', content: text });
             pending.replaceWith(await resultCard(text, state.latest));
             state.latest = text; state.applied = false;
@@ -532,6 +574,7 @@ function startSession(key, target) {
             status.textContent = '';
             if (!aborted) console.error(LOG, err);
         } finally {
+            clearInterval(timer);
             setBusy(false);
             scrollDown();
             input.focus();

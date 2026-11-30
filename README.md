@@ -26,7 +26,7 @@ https://github.com/notm1sty-commits/sillytavern-character-maker
 
 Extensions → **✨ Character Maker** → choose a **connection profile**. Pick a profile with a neutral preset (e.g. *Default*), not a roleplay preset: roleplay presets make the model play the character instead of editing it.
 
-If the model reasons before answering, keep **Max response tokens** high (6000 or more), because reasoning uses tokens too.
+If the model reasons before answering, keep **Max response tokens** high (8000 or more), because reasoning uses tokens too.
 
 ## Usage
 
