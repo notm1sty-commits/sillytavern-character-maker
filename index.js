@@ -200,7 +200,7 @@ function cardContext(excludeKey, target) {
 }
 
 function charName() {
-    return val('character_name_pole') || ctx().name2 || '';
+    return val('character_name_pole').trim();
 }
 
 // --------------------------------------------------------------------------------------------
@@ -215,13 +215,18 @@ async function callModel(messages, signal) {
     if (!profiles().some(p => p.id === s.profileId)) throw new Error('The selected connection profile no longer exists. Choose another one in Extensions → Character Maker.');
     if (!Svc) throw new Error('Connection Manager is not available.');
 
-    const res = await Svc.sendRequest(s.profileId, messages, Number(s.maxTokens) || 6000, {
-        stream: false,
-        signal,
-        extractData: true,
-        includePreset: true,
-        includeInstruct: true,
-    });
+    const maxTokens = Number(s.maxTokens) || 6000;
+    const opts = { stream: false, signal, extractData: true, includePreset: true, includeInstruct: true };
+    let res;
+    try {
+        res = await Svc.sendRequest(s.profileId, messages, maxTokens, opts);
+    } catch (err) {
+        if (signal?.aborted) throw err;
+        // Some presets carry settings the provider rejects (e.g. an unsupported reasoning effort).
+        // Retry once without the profile's preset before giving up.
+        console.warn(LOG, 'Request with preset failed, retrying without preset:', err);
+        res = await Svc.sendRequest(s.profileId, messages, maxTokens, { ...opts, includePreset: false });
+    }
     const content = typeof res === 'string' ? res : (res?.content ?? '');
     const out = cleanOutput(content);
     if (!out) throw new Error('The model returned an empty answer (it may have spent all tokens on reasoning — raise Max tokens).');
@@ -591,6 +596,9 @@ function makeButton(key, getTarget) {
             e.preventDefault(); e.stopPropagation();
             const t = getTarget();
             if (!t) return toast('error', 'Field not found.');
+            if (!FIELDS[key]?.persona && ctx().characterId === undefined && !document.getElementById('character_name_pole')?.value) {
+                return toast('warning', 'Open a character first.');
+            }
             startSession(key, t);
         },
     });
