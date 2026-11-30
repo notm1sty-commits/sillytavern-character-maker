@@ -1,0 +1,12 @@
+{
+    "display_name": "Character Maker",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "notm1sty",
+    "version": "0.1.0",
+    "homePage": "https://github.com/notm1sty-commits/sillytavern-character-maker",
+    "auto_update": true
+}

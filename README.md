@@ -1,0 +1,39 @@
+# Character Maker
+
+A SillyTavern extension for editing or creating character card fields with an LLM: describe the change, review the result and the highlighted changes in a mini-chat, refine it with follow-up messages, then apply it to the field.
+
+## Features
+
+- A ✨ button next to every card field: Description, Personality, Scenario, First message, Alternate greetings, Examples of dialogue, Creator's notes, Main prompt override, Post-history instructions, Character's note. Also next to Persona description.
+- **Edit mode.** Describe what to change. The model returns the full new field text, and the **Changes** tab highlights what was added or removed.
+- **Create mode.** If the field is empty, the model writes it from scratch, using the rest of the card as context.
+- **Mini-chat refinement.** Send follow-up requests ("keep the height as it was", "add a scar") until the result looks right.
+- **Apply** writes the result into the SillyTavern field, which saves it as usual. **Revert last apply** puts the previous text back.
+- A built-in system prompt, plus its own instructions for each field (e.g. first messages never write for `{{user}}`, dialogue examples use `<START>` blocks). Both are editable in the settings.
+- **Quick prompts:** saved requests (polish English, translate, shorten, more detail…). You can add your own.
+- Optional **card context**: the other fields are sent so the edit stays consistent.
+- Mobile layout (full screen on phones).
+
+## Installation
+
+Extensions → Install extension → paste:
+
+```
+https://github.com/notm1sty-commits/sillytavern-character-maker
+```
+
+## Setup
+
+Extensions → **✨ Character Maker** → choose a **connection profile**. Pick a profile with a neutral preset (e.g. *Default*), not a roleplay preset: roleplay presets make the model play the character instead of editing it.
+
+If the model reasons before answering, keep **Max response tokens** high (6000 or more), because reasoning uses tokens too.
+
+## Usage
+
+1. Open a character (or Persona Management).
+2. Click ✨ next to a field.
+3. Write a request or choose a quick prompt, then press **Ctrl+Enter** or the send button.
+4. Check the **Result** / **Changes** tabs and refine with follow-up messages if needed.
+5. Click **Apply** (or **Use this** on any earlier version).
+
+Requires SillyTavern 1.13+ with the Connection Manager extension enabled (it is built in).

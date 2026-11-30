@@ -1,0 +1,691 @@
+/*
+ * Character Maker — edit or create any character / persona field with an LLM,
+ * review the changes in a mini-chat, refine, then apply.
+ */
+
+const MODULE = 'characterMaker';
+const LOG = '[Character Maker]';
+
+// --------------------------------------------------------------------------------------------
+// Fields
+// --------------------------------------------------------------------------------------------
+
+/** Field definitions. `id` = textarea id in SillyTavern. */
+const FIELDS = {
+    description_textarea: {
+        label: 'Description',
+        guide: `This is the main character definition (sent to the model every turn). It may contain appearance, background, personality, abilities, relationships, speech style, likes/dislikes, etc. Keep whatever structure the original uses (headings, brackets, lists, prose). Be concrete and specific; avoid vague filler adjectives.`,
+    },
+    personality_textarea: {
+        label: 'Personality summary',
+        guide: `This is a short personality summary (a few sentences or a comma-separated trait list). Keep it compact; the full detail belongs in the Description.`,
+    },
+    scenario_pole: {
+        label: 'Scenario',
+        guide: `This describes the current situation / setting in which the roleplay starts: where, when, what is going on, and how {{char}} and {{user}} are related right now. Keep it short (a paragraph or two).`,
+    },
+    firstmessage_textarea: {
+        label: 'First message',
+        guide: `This is the opening roleplay message written by {{char}} (or the narrator) that starts the chat. Write it as roleplay prose: actions/narration and dialogue in the same style as the original. Set the scene and give {{user}} something to respond to. NEVER write {{user}}'s actions, words, thoughts or feelings — end on a hook for {{user}}.`,
+    },
+    alternate_greeting: {
+        label: 'Alternate greeting',
+        guide: `This is an alternate opening message (another possible first message). Same rules as the first message: roleplay prose by {{char}}/narrator, sets a scene, NEVER writes {{user}}'s actions, words, thoughts or feelings, ends on a hook.`,
+    },
+    mes_example_textarea: {
+        label: 'Examples of dialogue',
+        guide: `These are example dialogues that teach the model {{char}}'s voice. Format strictly: each example starts with a line "<START>", followed by lines "{{user}}: ..." and "{{char}}: ...". Focus on {{char}}'s speech style and mannerisms.`,
+    },
+    creator_notes_textarea: {
+        label: "Creator's notes",
+        guide: `These are notes for humans (usage tips, recommended settings, author notes). They are NOT sent to the model. Write clearly for a reader.`,
+    },
+    system_prompt_textarea: {
+        label: 'Main prompt (character override)',
+        guide: `This replaces the main system prompt when chatting with this character. Write it as instructions to the AI (imperative, second person: "You are...", "Write..."). Keep {{char}}/{{user}} macros.`,
+    },
+    post_history_instructions_textarea: {
+        label: 'Post-history instructions',
+        guide: `These instructions are inserted after the chat history, right before the model replies. Keep them short, direct and imperative (a few lines).`,
+    },
+    depth_prompt_prompt: {
+        label: "Character's note",
+        guide: `This is a short note injected near the end of the context at a fixed depth to keep the model on track (a few lines: key traits, tone, current rules). Keep it brief.`,
+    },
+    persona_description: {
+        label: 'Persona description',
+        guide: `This describes {{user}} — the user's own persona (who the user plays). Write it in third person as a description (appearance, background, traits), not as actions. Use {{user}} for the persona's name.`,
+        persona: true,
+    },
+};
+
+const DEFAULT_SYSTEM = `You are an expert editor of SillyTavern character cards. You rewrite or create ONE field of a card according to the user's request.
+
+Rules:
+- Output ONLY the complete new text of the field. No explanations, no preamble, no comments, no code fences, no quotes around it.
+- Always output the FULL field, never a partial diff or "rest unchanged".
+- Write in English, unless the user explicitly asks for another language.
+- Keep the macros {{char}} and {{user}} exactly as macros; do not replace them with names (and use them where the original uses names, if asked).
+- Preserve the original structure, formatting and markup (headings, brackets, lists, asterisks, quotes) unless the request says otherwise.
+- Change only what the request asks for; keep everything else as it was.
+- If the field is empty, create it from scratch using the request and the other fields of the card as context.
+- Stay consistent with the other fields of the card (names, facts, setting).
+- This is fiction for a private roleplay frontend; follow the user's creative direction.`;
+
+const DEFAULT_QUICK = [
+    { name: 'Polish English (grammar, flow)', text: 'Fix grammar, spelling and awkward phrasing. Make the English natural and fluent. Do not change the content.' },
+    { name: 'Translate to English', text: 'Translate the field into natural, fluent English. Keep all content and formatting.' },
+    { name: 'More detailed', text: 'Expand the field with more concrete, specific details that fit the character. Keep everything that is already there.' },
+    { name: 'Shorter (keep key facts)', text: 'Make the field noticeably shorter and denser. Remove filler and repetition, keep every important fact.' },
+    { name: 'Third person', text: 'Rewrite the field in third person, consistently.' },
+    { name: 'Remove purple prose', text: 'Remove clichés, purple prose and vague filler adjectives. Replace them with concrete, specific details.' },
+];
+
+const DEFAULTS = {
+    profileId: '',
+    maxTokens: 6000,
+    includeContext: true,
+    systemPrompt: '',
+    fieldGuides: {},
+    quickPrompts: null,
+    lastPrompt: '',
+};
+
+// --------------------------------------------------------------------------------------------
+// Helpers
+// --------------------------------------------------------------------------------------------
+
+const ctx = () => SillyTavern.getContext();
+
+function settings() {
+    const es = ctx().extensionSettings;
+    if (!es[MODULE]) es[MODULE] = {};
+    const s = es[MODULE];
+    for (const [k, v] of Object.entries(DEFAULTS)) {
+        if (s[k] === undefined) s[k] = structuredClone(v);
+    }
+    if (!Array.isArray(s.quickPrompts)) s.quickPrompts = structuredClone(DEFAULT_QUICK);
+    return s;
+}
+
+const save = () => ctx().saveSettingsDebounced();
+
+function el(tag, attrs = {}, ...children) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+        if (v === undefined || v === null || v === false) continue;
+        if (k === 'class') e.className = v;
+        else if (k === 'text') e.textContent = v;
+        else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+        else e.setAttribute(k, v === true ? '' : v);
+    }
+    for (const ch of children.flat()) {
+        if (ch === null || ch === undefined || ch === false) continue;
+        e.append(ch instanceof Node ? ch : document.createTextNode(String(ch)));
+    }
+    return e;
+}
+
+function toast(type, msg) {
+    try { toastr[type](msg, 'Character Maker'); } catch { console.log(LOG, msg); }
+}
+
+function systemPrompt() {
+    const s = settings();
+    return (s.systemPrompt && s.systemPrompt.trim()) ? s.systemPrompt : DEFAULT_SYSTEM;
+}
+
+function fieldGuide(key) {
+    const s = settings();
+    const custom = s.fieldGuides?.[key];
+    return (custom && custom.trim()) ? custom : FIELDS[key].guide;
+}
+
+function profiles() {
+    return ctx().extensionSettings?.connectionManager?.profiles ?? [];
+}
+
+/** Clean the model output: drop reasoning blocks, code fences, wrapper quotes. */
+function cleanOutput(text) {
+    let t = String(text ?? '');
+    t = t.replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1>/gi, '');
+    t = t.trim();
+    const fence = t.match(/^```[\w-]*\n([\s\S]*?)\n```$/);
+    if (fence) t = fence[1];
+    return t.trim();
+}
+
+async function countTokens(text) {
+    try { return await ctx().getTokenCountAsync(text); } catch { return Math.round(text.length / 4); }
+}
+
+// --------------------------------------------------------------------------------------------
+// Card context
+// --------------------------------------------------------------------------------------------
+
+function val(id) {
+    return document.getElementById(id)?.value ?? '';
+}
+
+function cardContext(excludeKey, target) {
+    const lines = [];
+    const add = (label, text) => {
+        if (!text || !text.trim()) return;
+        lines.push(`### ${label}\n${text.trim()}`);
+    };
+
+    if (FIELDS[excludeKey]?.persona) {
+        const c = ctx();
+        add('Persona name', c.name1);
+        return lines.join('\n\n');
+    }
+
+    add('Character name', val('character_name_pole'));
+    for (const [id, def] of Object.entries(FIELDS)) {
+        if (def.persona || id === 'alternate_greeting') continue;
+        if (id === excludeKey) continue;
+        if (id === 'creator_notes_textarea') continue;
+        let text = val(id);
+        if (id === 'firstmessage_textarea' && text.length > 3000) text = text.slice(0, 3000) + '\n[...]';
+        add(def.label, text);
+    }
+    if (excludeKey === 'alternate_greeting') {
+        const others = [...document.querySelectorAll('.alternate_greeting_text')]
+            .filter(t => t !== target)
+            .map((t, i) => `(#${i + 1}) ${t.value.slice(0, 600)}${t.value.length > 600 ? ' [...]' : ''}`)
+            .filter(x => x.trim().length > 5);
+        if (others.length) add('Other alternate greetings (avoid repeating their setups)', others.join('\n'));
+    }
+    return lines.join('\n\n');
+}
+
+function charName() {
+    return val('character_name_pole') || ctx().name2 || '';
+}
+
+// --------------------------------------------------------------------------------------------
+// LLM
+// --------------------------------------------------------------------------------------------
+
+async function callModel(messages, signal) {
+    const s = settings();
+    const c = ctx();
+    const Svc = c.ConnectionManagerRequestService;
+    if (!s.profileId) throw new Error('Choose a connection profile in Extensions → Character Maker.');
+    if (!profiles().some(p => p.id === s.profileId)) throw new Error('The selected connection profile no longer exists. Choose another one in Extensions → Character Maker.');
+    if (!Svc) throw new Error('Connection Manager is not available.');
+
+    const res = await Svc.sendRequest(s.profileId, messages, Number(s.maxTokens) || 6000, {
+        stream: false,
+        signal,
+        extractData: true,
+        includePreset: true,
+        includeInstruct: true,
+    });
+    const content = typeof res === 'string' ? res : (res?.content ?? '');
+    const out = cleanOutput(content);
+    if (!out) throw new Error('The model returned an empty answer (it may have spent all tokens on reasoning — raise Max tokens).');
+    return out;
+}
+
+// --------------------------------------------------------------------------------------------
+// Diff (word level, LCS)
+// --------------------------------------------------------------------------------------------
+
+function tokenizeDiff(text) {
+    return String(text).match(/\s+|[^\s]+/g) ?? [];
+}
+
+/** Returns [{type:'eq'|'add'|'del', text}] */
+function diff(a, b) {
+    let A = tokenizeDiff(a);
+    let B = tokenizeDiff(b);
+    let unit = 'word';
+    if (A.length * B.length > 6_000_000) {
+        A = String(a).split(/(?<=\n)/);
+        B = String(b).split(/(?<=\n)/);
+        unit = 'line';
+        if (A.length * B.length > 6_000_000) return null;
+    }
+    // trim common prefix/suffix
+    let pre = 0;
+    while (pre < A.length && pre < B.length && A[pre] === B[pre]) pre++;
+    let suf = 0;
+    while (suf < A.length - pre && suf < B.length - pre && A[A.length - 1 - suf] === B[B.length - 1 - suf]) suf++;
+    const a2 = A.slice(pre, A.length - suf);
+    const b2 = B.slice(pre, B.length - suf);
+    const n = a2.length, m = b2.length;
+    const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+            dp[i][j] = a2[i] === b2[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+    }
+    const out = [];
+    const push = (type, text) => {
+        const last = out[out.length - 1];
+        if (last && last.type === type) last.text += text; else out.push({ type, text });
+    };
+    if (pre) push('eq', A.slice(0, pre).join(''));
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+        if (a2[i] === b2[j]) { push('eq', a2[i]); i++; j++; }
+        else if (dp[i + 1][j] >= dp[i][j + 1]) { push('del', a2[i]); i++; }
+        else { push('add', b2[j]); j++; }
+    }
+    while (i < n) push('del', a2[i++]);
+    while (j < m) push('add', b2[j++]);
+    if (suf) push('eq', A.slice(A.length - suf).join(''));
+    out.unit = unit;
+    return out;
+}
+
+function renderDiff(oldText, newText) {
+    const wrap = el('div', { class: 'cm-diff' });
+    if (!oldText.trim()) {
+        wrap.append(el('div', { class: 'cm-muted', text: 'The field was empty — everything is new.' }));
+        return wrap;
+    }
+    const d = diff(oldText, newText);
+    if (!d) {
+        wrap.append(el('div', { class: 'cm-muted', text: 'The texts are too long to compare.' }));
+        return wrap;
+    }
+    let added = 0, removed = 0;
+    for (const part of d) {
+        if (part.type === 'eq') wrap.append(el('span', { text: part.text }));
+        else if (part.type === 'add') { wrap.append(el('ins', { text: part.text })); added += part.text.trim() ? 1 : 0; }
+        else { wrap.append(el('del', { text: part.text })); removed += part.text.trim() ? 1 : 0; }
+    }
+    if (!added && !removed) {
+        wrap.replaceChildren(el('div', { class: 'cm-muted', text: 'No changes.' }));
+    }
+    return wrap;
+}
+
+// --------------------------------------------------------------------------------------------
+// Undo memory (per session)
+// --------------------------------------------------------------------------------------------
+
+const backups = new WeakMap(); // textarea -> previous text (last apply)
+
+function applyToField(target, text) {
+    if (!document.body.contains(target)) {
+        throw new Error('The field is no longer on screen (the editor was closed or another character was opened). Copy the text instead.');
+    }
+    backups.set(target, target.value);
+    target.value = text;
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
+    try { window.jQuery?.(target).trigger('input'); } catch { /* already dispatched natively */ }
+}
+
+// --------------------------------------------------------------------------------------------
+// Modal
+// --------------------------------------------------------------------------------------------
+
+let openModal = null;
+
+function closeModal() {
+    if (!openModal) return;
+    openModal.abort?.abort();
+    openModal.root.remove();
+    document.removeEventListener('keydown', openModal.onKey, true);
+    openModal = null;
+}
+
+function startSession(key, target) {
+    closeModal();
+    const s = settings();
+    const def = FIELDS[key];
+    const original = target.value;
+    const createMode = !original.trim();
+    const state = {
+        key, target, original,
+        messages: [],
+        latest: null,
+        abort: null,
+        busy: false,
+    };
+
+    // ---------- layout
+    const title = el('div', { class: 'cm-title' },
+        el('i', { class: 'fa-solid fa-wand-magic-sparkles' }),
+        el('span', { text: ` ${createMode ? 'Create' : 'Edit'}: ${def.label}` }),
+        !def.persona && charName() ? el('span', { class: 'cm-sub', text: ` — ${charName()}` }) : null,
+    );
+    const closeBtn = el('div', { class: 'cm-icon-btn fa-solid fa-xmark', title: 'Close (Esc)', onclick: () => tryClose() });
+    const undoBtn = el('div', {
+        class: 'menu_button cm-small', title: 'Restore the text that was in the field before your last apply',
+        onclick: () => {
+            const prev = backups.get(target);
+            if (prev === undefined) return;
+            applyToField(target, prev);
+            backups.delete(target);
+            undoBtn.classList.add('cm-hidden');
+            toast('info', 'Previous text restored.');
+        },
+    }, el('i', { class: 'fa-solid fa-rotate-left' }), ' Revert last apply');
+    if (backups.get(target) === undefined) undoBtn.classList.add('cm-hidden');
+
+    const header = el('div', { class: 'cm-header' }, title, el('div', { class: 'cm-header-right' }, undoBtn, closeBtn));
+
+    // quick prompts row
+    const quickSelect = el('select', { class: 'text_pole cm-quick' });
+    const fillQuick = () => {
+        quickSelect.replaceChildren(el('option', { value: '', text: '— quick prompts —' }),
+            ...s.quickPrompts.map((q, i) => el('option', { value: String(i), text: q.name })));
+    };
+    fillQuick();
+    quickSelect.addEventListener('change', () => {
+        const q = s.quickPrompts[Number(quickSelect.value)];
+        if (q) { input.value = q.text; input.focus(); autoGrow(); }
+    });
+    const saveQuickBtn = el('div', {
+        class: 'cm-icon-btn fa-solid fa-floppy-disk', title: 'Save the current request as a quick prompt',
+        onclick: async () => {
+            const text = input.value.trim();
+            if (!text) return toast('warning', 'Write a request first.');
+            const name = await ctx().Popup.show.input('Save quick prompt', 'Name:', text.slice(0, 40));
+            if (!name) return;
+            s.quickPrompts.push({ name: String(name), text });
+            save(); fillQuick();
+            quickSelect.value = String(s.quickPrompts.length - 1);
+            toast('success', 'Saved.');
+        },
+    });
+    const delQuickBtn = el('div', {
+        class: 'cm-icon-btn fa-solid fa-trash-can', title: 'Delete the selected quick prompt',
+        onclick: async () => {
+            const i = Number(quickSelect.value);
+            if (!quickSelect.value || !s.quickPrompts[i]) return toast('warning', 'Select a quick prompt first.');
+            const ok = await ctx().Popup.show.confirm('Delete quick prompt?', s.quickPrompts[i].name);
+            if (!ok) return;
+            s.quickPrompts.splice(i, 1);
+            save(); fillQuick();
+        },
+    });
+    const ctxBox = el('label', { class: 'checkbox_label cm-ctx', title: 'Send the other fields of the card so the edit stays consistent' },
+        el('input', { type: 'checkbox', ...(s.includeContext ? { checked: true } : {}), onchange: e => { s.includeContext = e.target.checked; save(); } }),
+        el('span', { text: 'Card as context' }));
+    const toolbar = el('div', { class: 'cm-toolbar' }, quickSelect, saveQuickBtn, delQuickBtn, ctxBox);
+
+    // log
+    const log = el('div', { class: 'cm-log' });
+    log.append(el('div', { class: 'cm-hint' },
+        createMode
+            ? 'The field is empty. Describe what to create — the model will write it from scratch using the rest of the card.'
+            : 'Describe what to change. You will see the result and the changes, then you can refine it with follow-up messages before applying.'));
+
+    // composer
+    const input = el('textarea', {
+        class: 'text_pole cm-input', rows: '2',
+        placeholder: createMode ? 'What should be in this field?' : 'What to change? (Ctrl+Enter to send)',
+    });
+    const autoGrow = () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 220) + 'px'; };
+    input.addEventListener('input', autoGrow);
+    input.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); }
+    });
+    const sendBtn = el('div', { class: 'menu_button cm-send', title: 'Send (Ctrl+Enter)', onclick: () => send() },
+        el('i', { class: 'fa-solid fa-paper-plane' }));
+    const stopBtn = el('div', { class: 'menu_button cm-send cm-hidden', title: 'Stop', onclick: () => state.abort?.abort() },
+        el('i', { class: 'fa-solid fa-stop' }));
+    const composer = el('div', { class: 'cm-composer' }, input, sendBtn, stopBtn);
+
+    // footer
+    const applyBtn = el('div', { class: 'menu_button cm-apply disabled', onclick: () => apply(state.latest) },
+        el('i', { class: 'fa-solid fa-check' }), ' Apply');
+    const cancelBtn = el('div', { class: 'menu_button', onclick: () => tryClose() }, 'Close');
+    const status = el('div', { class: 'cm-status' });
+    const footer = el('div', { class: 'cm-footer' }, status, el('div', { class: 'cm-footer-btns' }, cancelBtn, applyBtn));
+
+    const dialog = el('div', { class: 'cm-dialog', role: 'dialog' }, header, toolbar, log, composer, footer);
+    const root = el('div', { class: 'cm-overlay' }, dialog);
+    root.addEventListener('mousedown', e => { if (e.target === root) tryClose(); });
+    document.body.append(root);
+
+    const onKey = e => { if (e.key === 'Escape' && openModal?.root === root) { e.stopPropagation(); tryClose(); } };
+    document.addEventListener('keydown', onKey, true);
+    openModal = { root, onKey, abort: null };
+
+    setTimeout(() => input.focus(), 30);
+
+    // ---------- behaviour
+    async function tryClose() {
+        if (state.busy) { state.abort?.abort(); }
+        if (state.latest && !state.applied) {
+            const ok = await ctx().Popup.show.confirm('Close without applying?', 'The generated text will be lost.');
+            if (!ok) return;
+        }
+        closeModal();
+    }
+
+    function setBusy(b) {
+        state.busy = b;
+        sendBtn.classList.toggle('cm-hidden', b);
+        stopBtn.classList.toggle('cm-hidden', !b);
+        input.disabled = b;
+        status.textContent = b ? 'Generating…' : status.textContent;
+        status.classList.toggle('cm-working', b);
+    }
+
+    function scrollDown() { log.scrollTop = log.scrollHeight; }
+
+    function buildFirstUserMessage(request) {
+        const parts = [];
+        if (s.includeContext) {
+            const cc = cardContext(key, target);
+            if (cc) parts.push(`<card_context>\n${cc}\n</card_context>`);
+        }
+        parts.push(`<field name="${def.label}">\n${original.trim() ? original : '(empty)'}\n</field>`);
+        parts.push(`<request>\n${request}\n</request>`);
+        parts.push(createMode
+            ? `Write the full text of the "${def.label}" field now.`
+            : `Rewrite the "${def.label}" field according to the request. Output the full new text of the field only.`);
+        return parts.join('\n\n');
+    }
+
+    async function send() {
+        if (state.busy) return;
+        const request = input.value.trim();
+        if (!request) { input.focus(); return; }
+
+        if (!state.messages.length) {
+            state.messages.push({ role: 'system', content: `${systemPrompt()}\n\nField being edited: ${def.label}\n${fieldGuide(key)}` });
+            state.messages.push({ role: 'user', content: buildFirstUserMessage(request) });
+            s.lastPrompt = request; save();
+        } else {
+            state.messages.push({ role: 'user', content: `Revise your last version of the field: ${request}\nOutput the full new text of the field only.` });
+        }
+
+        log.querySelector('.cm-hint')?.remove();
+        log.append(el('div', { class: 'cm-msg cm-user', text: request }));
+        input.value = ''; autoGrow();
+        const pending = el('div', { class: 'cm-msg cm-bot cm-pending' }, el('i', { class: 'fa-solid fa-spinner fa-spin' }), ' Writing…');
+        log.append(pending); scrollDown();
+
+        const ac = new AbortController();
+        state.abort = ac; openModal.abort = ac;
+        setBusy(true);
+        const started = Date.now();
+        try {
+            const text = await callModel(state.messages, ac.signal);
+            state.messages.push({ role: 'assistant', content: text });
+            pending.replaceWith(await resultCard(text, state.messages.length));
+            state.latest = text; state.applied = false;
+            applyBtn.classList.remove('disabled');
+            status.textContent = `Done in ${Math.round((Date.now() - started) / 1000)}s`;
+        } catch (err) {
+            state.messages.pop(); // remove the failed user turn
+            if (state.messages.length === 1) state.messages.length = 0;
+            const aborted = ac.signal.aborted || err?.name === 'AbortError';
+            pending.replaceWith(el('div', { class: 'cm-msg cm-error', text: aborted ? 'Stopped.' : `Error: ${err?.message || err}` }));
+            input.value = request; autoGrow();
+            status.textContent = '';
+            if (!aborted) console.error(LOG, err);
+        } finally {
+            setBusy(false);
+            scrollDown();
+            input.focus();
+        }
+    }
+
+    async function resultCard(text, idx) {
+        const tokens = await countTokens(text);
+        const oldTokens = await countTokens(original);
+        const body = el('div', { class: 'cm-result-body' });
+        const showText = () => { body.replaceChildren(el('div', { class: 'cm-text', text })); tabText.classList.add('active'); tabDiff.classList.remove('active'); };
+        const showDiff = () => { body.replaceChildren(renderDiff(original, text)); tabDiff.classList.add('active'); tabText.classList.remove('active'); };
+        const tabText = el('div', { class: 'cm-tab active', onclick: showText }, 'Result');
+        const tabDiff = el('div', { class: 'cm-tab', onclick: showDiff }, 'Changes');
+        const delta = original.trim() ? ` (${tokens - oldTokens >= 0 ? '+' : ''}${tokens - oldTokens})` : '';
+        const meta = el('span', { class: 'cm-meta', text: `${tokens} tokens${delta}` });
+        const copyBtn = el('div', {
+            class: 'cm-icon-btn fa-solid fa-copy', title: 'Copy',
+            onclick: async () => { try { await navigator.clipboard.writeText(text); toast('success', 'Copied.'); } catch { toast('error', 'Clipboard is not available here.'); } },
+        });
+        const useBtn = el('div', { class: 'menu_button cm-small', title: 'Apply this version to the field', onclick: () => apply(text) },
+            el('i', { class: 'fa-solid fa-check' }), ' Use this');
+        const head = el('div', { class: 'cm-result-head' }, tabText, tabDiff, meta, el('span', { class: 'cm-grow' }), copyBtn, useBtn);
+        const card = el('div', { class: 'cm-msg cm-bot' }, head, body);
+        if (original.trim()) showDiff(); else showText();
+        return card;
+    }
+
+    function apply(text) {
+        if (!text) return;
+        try {
+            applyToField(target, text);
+            state.applied = true;
+            undoBtn.classList.remove('cm-hidden');
+            toast('success', `${def.label} updated.`);
+            closeModal();
+        } catch (err) {
+            toast('error', err.message);
+        }
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// Buttons next to fields
+// --------------------------------------------------------------------------------------------
+
+function makeButton(key, getTarget) {
+    return el('i', {
+        class: 'cm-field-btn fa-solid fa-wand-magic-sparkles right_menu_button interactable',
+        title: 'Edit with AI (Character Maker)',
+        tabindex: '0',
+        onclick: e => {
+            e.preventDefault(); e.stopPropagation();
+            const t = getTarget();
+            if (!t) return toast('error', 'Field not found.');
+            startSession(key, t);
+        },
+    });
+}
+
+function injectButtons(root = document) {
+    for (const id of Object.keys(FIELDS)) {
+        if (id === 'alternate_greeting') continue;
+        const icons = root.querySelectorAll(`.editor_maximize[data-for="${id}"]`);
+        for (const icon of icons) {
+            if (icon.closest('.popup')) continue; // copies inside the "expanded editor" popup
+            if (icon.nextElementSibling?.classList?.contains('cm-field-btn')) continue;
+            icon.after(makeButton(id, () => document.getElementById(id)));
+        }
+    }
+    for (const box of root.querySelectorAll('.alternate_greeting')) {
+        const icon = box.querySelector('.editor_maximize');
+        if (!icon || icon.nextElementSibling?.classList?.contains('cm-field-btn')) continue;
+        icon.after(makeButton('alternate_greeting', () => box.querySelector('textarea.alternate_greeting_text')));
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// Settings panel
+// --------------------------------------------------------------------------------------------
+
+function buildSettingsPanel() {
+    const s = settings();
+    const container = document.getElementById('extensions_settings2') ?? document.getElementById('extensions_settings');
+    if (!container || document.getElementById('cm-settings')) return;
+
+    const profileSel = el('select', { class: 'text_pole' });
+    const fillProfiles = () => {
+        profileSel.replaceChildren(el('option', { value: '', text: '— choose a connection profile —' }),
+            ...profiles().map(p => el('option', { value: p.id, text: `${p.name}${p.model ? ` (${p.model})` : ''}` })));
+        profileSel.value = s.profileId || '';
+    };
+    fillProfiles();
+    profileSel.addEventListener('focus', fillProfiles);
+    profileSel.addEventListener('change', () => { s.profileId = profileSel.value; save(); });
+
+    const maxTok = el('input', { type: 'number', class: 'text_pole', min: '500', max: '64000', step: '500', value: String(s.maxTokens) });
+    maxTok.addEventListener('change', () => { s.maxTokens = Math.max(500, Number(maxTok.value) || 6000); maxTok.value = s.maxTokens; save(); });
+
+    const sysTa = el('textarea', { class: 'text_pole textarea_compact', rows: '8' });
+    sysTa.value = systemPrompt();
+    sysTa.addEventListener('input', () => { s.systemPrompt = sysTa.value === DEFAULT_SYSTEM ? '' : sysTa.value; save(); });
+    const sysReset = el('div', { class: 'menu_button cm-small', onclick: () => { s.systemPrompt = ''; sysTa.value = DEFAULT_SYSTEM; save(); } },
+        el('i', { class: 'fa-solid fa-rotate-left' }), ' Reset');
+
+    const fieldSel = el('select', { class: 'text_pole' },
+        ...Object.entries(FIELDS).map(([k, d]) => el('option', { value: k, text: d.label })));
+    const fieldTa = el('textarea', { class: 'text_pole textarea_compact', rows: '5' });
+    const loadField = () => { fieldTa.value = fieldGuide(fieldSel.value); };
+    fieldSel.addEventListener('change', loadField);
+    fieldTa.addEventListener('input', () => {
+        const k = fieldSel.value;
+        if (fieldTa.value.trim() === FIELDS[k].guide.trim() || !fieldTa.value.trim()) delete s.fieldGuides[k];
+        else s.fieldGuides[k] = fieldTa.value;
+        save();
+    });
+    const fieldReset = el('div', { class: 'menu_button cm-small', onclick: () => { delete s.fieldGuides[fieldSel.value]; loadField(); save(); } },
+        el('i', { class: 'fa-solid fa-rotate-left' }), ' Reset');
+    loadField();
+
+    const quickReset = el('div', {
+        class: 'menu_button cm-small',
+        onclick: async () => {
+            const ok = await ctx().Popup.show.confirm('Restore default quick prompts?', 'Your own quick prompts will be removed.');
+            if (!ok) return;
+            s.quickPrompts = structuredClone(DEFAULT_QUICK); save(); toast('success', 'Quick prompts restored.');
+        },
+    }, el('i', { class: 'fa-solid fa-rotate-left' }), ' Restore default quick prompts');
+
+    const panel = el('div', { id: 'cm-settings', class: 'cm-settings' },
+        el('div', { class: 'inline-drawer' },
+            el('div', { class: 'inline-drawer-toggle inline-drawer-header' },
+                el('b', {}, '✨ Character Maker'),
+                el('div', { class: 'inline-drawer-icon fa-solid fa-circle-chevron-down down' })),
+            el('div', { class: 'inline-drawer-content' },
+                el('small', { class: 'cm-muted', text: 'Click the ✨ icon next to any character or persona field to edit it with an LLM.' }),
+                el('label', { text: 'Connection profile' }), profileSel,
+                el('small', { class: 'cm-muted', text: 'Tip: a profile with a neutral preset (e.g. Default), not a roleplay preset.' }),
+                el('label', { text: 'Max response tokens' }), maxTok,
+                el('small', { class: 'cm-muted', text: 'Include room for reasoning if the model thinks before answering.' }),
+                el('div', { class: 'cm-row' }, el('label', { text: 'System prompt' }), sysReset), sysTa,
+                el('div', { class: 'cm-row' }, el('label', { text: 'Field instructions' }), fieldReset), fieldSel, fieldTa,
+                quickReset,
+            )));
+    container.append(panel);
+}
+
+// --------------------------------------------------------------------------------------------
+// Init
+// --------------------------------------------------------------------------------------------
+
+(function init() {
+    settings();
+    buildSettingsPanel();
+    injectButtons();
+    let scheduled = false;
+    const obs = new MutationObserver(() => {
+        if (scheduled) return;
+        scheduled = true;
+        requestAnimationFrame(() => { scheduled = false; injectButtons(); });
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
+    console.log(LOG, 'loaded');
+})();
