@@ -334,8 +334,8 @@ let openModal = null;
 function closeModal() {
     if (!openModal) return;
     openModal.abort?.abort();
+    try { openModal.root.close(); } catch { /* already closed */ }
     openModal.root.remove();
-    document.removeEventListener('keydown', openModal.onKey, true);
     openModal = null;
 }
 
@@ -445,14 +445,16 @@ function startSession(key, target) {
     const status = el('div', { class: 'cm-status' });
     const footer = el('div', { class: 'cm-footer' }, status, el('div', { class: 'cm-footer-btns' }, cancelBtn, applyBtn));
 
-    const dialog = el('div', { class: 'cm-dialog', role: 'dialog' }, header, toolbar, log, composer, footer);
-    const root = el('div', { class: 'cm-overlay' }, dialog);
+    const dialog = el('div', { class: 'cm-dialog' }, header, toolbar, log, composer, footer);
+    // A native <dialog> opened with showModal() lives in the browser's top layer, so it also
+    // appears above SillyTavern's own popups (e.g. the Alternate Greetings editor).
+    const root = el('dialog', { class: 'cm-overlay' }, dialog);
     root.addEventListener('mousedown', e => { if (e.target === root) tryClose(); });
+    root.addEventListener('cancel', e => { e.preventDefault(); tryClose(); });
     document.body.append(root);
+    root.showModal();
 
-    const onKey = e => { if (e.key === 'Escape' && openModal?.root === root) { e.stopPropagation(); tryClose(); } };
-    document.addEventListener('keydown', onKey, true);
-    openModal = { root, onKey, abort: null };
+    openModal = { root, abort: null };
 
     setTimeout(() => input.focus(), 30);
 
@@ -517,7 +519,7 @@ function startSession(key, target) {
         try {
             const text = await callModel(state.messages, ac.signal);
             state.messages.push({ role: 'assistant', content: text });
-            pending.replaceWith(await resultCard(text, state.messages.length));
+            pending.replaceWith(await resultCard(text, state.latest));
             state.latest = text; state.applied = false;
             applyBtn.classList.remove('disabled');
             status.textContent = `Done in ${Math.round((Date.now() - started) / 1000)}s`;
@@ -536,14 +538,19 @@ function startSession(key, target) {
         }
     }
 
-    async function resultCard(text, idx) {
+    async function resultCard(text, previous) {
         const tokens = await countTokens(text);
         const oldTokens = await countTokens(original);
         const body = el('div', { class: 'cm-result-body' });
-        const showText = () => { body.replaceChildren(el('div', { class: 'cm-text', text })); tabText.classList.add('active'); tabDiff.classList.remove('active'); };
-        const showDiff = () => { body.replaceChildren(renderDiff(original, text)); tabDiff.classList.add('active'); tabText.classList.remove('active'); };
-        const tabText = el('div', { class: 'cm-tab active', onclick: showText }, 'Result');
-        const tabDiff = el('div', { class: 'cm-tab', onclick: showDiff }, 'Changes');
+        const tabs = [];
+        const tab = (label, title, render) => {
+            const t = el('div', { class: 'cm-tab', title, onclick: () => { tabs.forEach(x => x.classList.remove('active')); t.classList.add('active'); body.replaceChildren(render()); } }, label);
+            tabs.push(t);
+            return t;
+        };
+        const tabText = tab('Result', 'The new text', () => el('div', { class: 'cm-text', text }));
+        const tabPrev = previous !== null ? tab('Changes', 'Compared with the previous version in this chat', () => renderDiff(previous, text)) : null;
+        const tabOrig = original.trim() ? tab(previous !== null ? 'vs original' : 'Changes', 'Compared with the text currently in the field', () => renderDiff(original, text)) : null;
         const delta = original.trim() ? ` (${tokens - oldTokens >= 0 ? '+' : ''}${tokens - oldTokens})` : '';
         const meta = el('span', { class: 'cm-meta', text: `${tokens} tokens${delta}` });
         const copyBtn = el('div', {
@@ -552,9 +559,9 @@ function startSession(key, target) {
         });
         const useBtn = el('div', { class: 'menu_button cm-small', title: 'Apply this version to the field', onclick: () => apply(text) },
             el('i', { class: 'fa-solid fa-check' }), ' Use this');
-        const head = el('div', { class: 'cm-result-head' }, tabText, tabDiff, meta, el('span', { class: 'cm-grow' }), copyBtn, useBtn);
+        const head = el('div', { class: 'cm-result-head' }, tabText, tabPrev, tabOrig, meta, el('span', { class: 'cm-grow' }), copyBtn, useBtn);
         const card = el('div', { class: 'cm-msg cm-bot' }, head, body);
-        if (original.trim()) showDiff(); else showText();
+        (tabPrev ?? tabOrig ?? tabText).click();
         return card;
     }
 
