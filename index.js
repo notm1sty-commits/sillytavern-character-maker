@@ -571,8 +571,19 @@ function startSession(key, target) {
 // Buttons next to fields
 // --------------------------------------------------------------------------------------------
 
+const liveButtons = new WeakSet();
+
+/** True if a working Character Maker button already follows this icon. */
+function hasLiveButton(icon) {
+    const next = icon.nextElementSibling;
+    if (!next?.classList?.contains('cm-field-btn')) return false;
+    if (liveButtons.has(next)) return true;
+    next.remove(); // a dead copy (e.g. cloned from a template) — replace it
+    return false;
+}
+
 function makeButton(key, getTarget) {
-    return el('i', {
+    const btn = el('i', {
         class: 'cm-field-btn fa-solid fa-wand-magic-sparkles right_menu_button interactable',
         title: 'Edit with AI (Character Maker)',
         tabindex: '0',
@@ -583,6 +594,8 @@ function makeButton(key, getTarget) {
             startSession(key, t);
         },
     });
+    liveButtons.add(btn);
+    return btn;
 }
 
 function injectButtons(root = document) {
@@ -590,14 +603,15 @@ function injectButtons(root = document) {
         if (id === 'alternate_greeting') continue;
         const icons = root.querySelectorAll(`.editor_maximize[data-for="${id}"]`);
         for (const icon of icons) {
-            if (icon.closest('.popup')) continue; // copies inside the "expanded editor" popup
-            if (icon.nextElementSibling?.classList?.contains('cm-field-btn')) continue;
+            if (icon.closest('.popup, .template_element')) continue; // expanded-editor copies and templates
+            if (hasLiveButton(icon)) continue;
             icon.after(makeButton(id, () => document.getElementById(id)));
         }
     }
     for (const box of root.querySelectorAll('.alternate_greeting')) {
+        if (box.closest('.template_element')) continue;
         const icon = box.querySelector('.editor_maximize');
-        if (!icon || icon.nextElementSibling?.classList?.contains('cm-field-btn')) continue;
+        if (!icon || hasLiveButton(icon)) continue;
         icon.after(makeButton('alternate_greeting', () => box.querySelector('textarea.alternate_greeting_text')));
     }
 }
