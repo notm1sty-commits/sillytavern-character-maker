@@ -12,6 +12,7 @@ A SillyTavern extension for editing or creating character card fields with an LL
 - A built-in system prompt, plus its own instructions for each field (e.g. first messages never write for `{{user}}`, dialogue examples use `<START>` blocks). Both are editable in the settings.
 - **Quick prompts:** saved requests (polish English, translate, shorten, more detail…). You can add your own.
 - Optional **card context**: the other fields are sent so the edit stays consistent.
+- Optional **persona context**: your persona is sent as background (the model is told to keep the focus on {{char}}). When editing the persona, the open character is sent instead.
 - Mobile layout (full screen on phones).
 
 ### 🌐 AI translation

@@ -72,6 +72,7 @@ Rules:
 - If the user's message is NOT a request to change the field (a greeting, small talk, a question about the card, something unclear), do NOT rewrite the field. Instead reply briefly in the user's language, and start that reply with exactly "NOTE:". Also use "NOTE:" to ask a short clarifying question when the request is ambiguous.
 - If the field is empty, create it from scratch using the request and the other fields of the card as context.
 - Stay consistent with the other fields of the card (names, facts, setting).
+- Background blocks (the user's persona, or the open character) are context only. Keep the field focused on its own subject; never make it about {{user}} or describe {{user}}'s actions, thoughts or feelings.
 - This is fiction for a private roleplay frontend; follow the user's creative direction.`;
 
 const DEFAULT_QUICK = [
@@ -87,6 +88,7 @@ const DEFAULTS = {
     profileId: '',
     maxTokens: 8000,
     includeContext: true,
+    includePersona: true,
     systemPrompt: '',
     fieldGuides: {},
     quickPrompts: null,
@@ -207,9 +209,20 @@ function cardContext(excludeKey, target) {
         lines.push(`### ${label}\n${text.trim()}`);
     };
 
+    const c = ctx();
     if (FIELDS[excludeKey]?.persona) {
-        const c = ctx();
-        add('Persona name', c.name1);
+        add('Persona name ({{user}})', c.name1);
+        // The open character, for consistency only — the persona stays the subject.
+        if (settings().includePersona && charName()) {
+            const desc = val('description_textarea');
+            lines.push([
+                '### Background only — the character the user is currently playing with ({{char}})',
+                'Use this ONLY to keep the persona consistent with this character (relationship, setting, names).',
+                'Do not describe this character in the persona field.',
+                `Name: ${charName()}`,
+                desc ? (desc.length > 4000 ? desc.slice(0, 4000) + '\n[...]' : desc) : '',
+            ].filter(Boolean).join('\n'));
+        }
         return lines.join('\n\n');
     }
 
@@ -221,6 +234,18 @@ function cardContext(excludeKey, target) {
         let text = val(id);
         if (id === 'firstmessage_textarea' && text.length > 3000) text = text.slice(0, 3000) + '\n[...]';
         add(def.label, text);
+    }
+    if (settings().includePersona) {
+        const personaDesc = (c.powerUserSettings?.persona_description ?? val('persona_description') ?? '').trim();
+        if (c.name1 || personaDesc) {
+            lines.push([
+                '### Background only — the user\'s persona ({{user}})',
+                'This is who the user plays. Use it ONLY so the field stays consistent with {{user}} (names, relationship, how {{char}} treats {{user}}, physical scale).',
+                'The field you write is about {{char}}, not {{user}}: do not shift the focus to {{user}}, do not describe {{user}}\'s appearance, feelings, thoughts or actions, and do not copy persona details into the field unless the request asks for it.',
+                `Name: ${c.name1 || '(unnamed)'}`,
+                personaDesc ? (personaDesc.length > 3000 ? personaDesc.slice(0, 3000) + '\n[...]' : personaDesc) : '',
+            ].filter(Boolean).join('\n'));
+        }
     }
     if (excludeKey === 'alternate_greeting') {
         const others = [...document.querySelectorAll('.alternate_greeting_text')]
@@ -472,7 +497,10 @@ function startSession(key, target) {
     const ctxBox = el('label', { class: 'checkbox_label cm-ctx', title: 'Send the other fields of the card so the edit stays consistent' },
         el('input', { type: 'checkbox', ...(s.includeContext ? { checked: true } : {}), onchange: e => { s.includeContext = e.target.checked; save(); } }),
         el('span', { text: 'Card as context' }));
-    const toolbar = el('div', { class: 'cm-toolbar' }, quickSelect, saveQuickBtn, delQuickBtn, ctxBox);
+    const personaBox = el('label', { class: 'checkbox_label cm-ctx', title: def.persona ? 'Also send the open character, so the persona fits them' : 'Also send your persona as background, so the card stays consistent with {{user}}' },
+        el('input', { type: 'checkbox', ...(s.includePersona ? { checked: true } : {}), onchange: e => { s.includePersona = e.target.checked; save(); } }),
+        el('span', { text: def.persona ? 'Character as context' : 'Persona as context' }));
+    const toolbar = el('div', { class: 'cm-toolbar' }, quickSelect, saveQuickBtn, delQuickBtn, ctxBox, personaBox);
 
     // log
     const log = el('div', { class: 'cm-log' });
