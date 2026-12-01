@@ -97,6 +97,11 @@ const DEFAULTS = {
     modelLang: 'English',
     autoMode: 'none', // none | responses | inputs | both
     tPrompt: '',
+    // avatars
+    imgModel: 'black-forest-labs/flux-3-image-klein',
+    imgStyle: 'auto',
+    imgAspect: '2:3',
+    imgPrompt: '',
 };
 
 const DEFAULT_TRANSLATE_PROMPT = `You are a professional literary translator of roleplay fiction. Translate the user's text into {{language}}.
@@ -894,6 +899,308 @@ function initTranslation() {
 }
 
 // --------------------------------------------------------------------------------------------
+// Avatar generator
+// --------------------------------------------------------------------------------------------
+
+const STYLES = {
+    auto: { label: 'Auto (from the card)', text: 'Infer the art style from the card. If the card states or clearly implies a style (anime, furry/anthro art, realistic photo, painting, cartoon...), use it. Anthropomorphic animal characters: high-quality furry digital art. Anime/manga-like settings: detailed anime illustration. Ordinary humans with no style hints: semi-realistic digital painting.' },
+    anime: { label: 'Anime', text: 'Detailed anime illustration, clean line art, cel shading, vibrant colors.' },
+    furry: { label: 'Furry / anthro art', text: 'High-quality furry digital art (anthropomorphic character), detailed fur texture, expressive face, professional furry artist style.' },
+    semi: { label: 'Semi-realistic', text: 'Semi-realistic digital painting, detailed, soft painterly rendering, cinematic lighting.' },
+    realistic: { label: 'Realistic photo', text: 'Photorealistic portrait photograph, natural skin texture, 85mm lens, shallow depth of field, soft studio or natural light.' },
+    painterly: { label: 'Painterly', text: 'Painterly illustration, visible brush strokes, rich colors, artistic lighting, fantasy book cover quality.' },
+};
+
+const DEFAULT_IMG_PROMPT = `You write ONE prompt for an AI image generator. The image will be used as the avatar (profile picture) of a roleplay character.
+
+Write the prompt in English, as one paragraph of 60-120 words. Output ONLY the prompt — no title, no commentary, no quotes.
+
+The image must be:
+- a portrait of a single subject: head and shoulders or upper body, facing the viewer or at a slight angle, the face clearly visible and expressive;
+- visually faithful to the card: species/body type, age impression, build, face, hair or fur colors and pattern, eye color, distinctive marks, typical clothing and accessories;
+- an expression, pose and mood that fit the personality;
+- a simple or softly blurred background that fits the setting, good lighting, high detail;
+- fully clothed and tasteful (safe for work), even if the card itself is explicit — no nudity, no sexual content;
+- without any text, letters, names, logos, watermarks or frames.
+
+Describe everything visually. Never use the character's name, {{char}} or {{user}} as a visual term. For anthropomorphic animal characters say "anthropomorphic <species>" and describe fur, muzzle, ears and tail.
+
+Art style: {{style}}`;
+
+async function fetchImageModels() {
+    try {
+        const r = await fetch('/api/openrouter/models/image', { method: 'POST', headers: ctx().getRequestHeaders() });
+        if (!r.ok) return [];
+        const list = await r.json();
+        return Array.isArray(list) ? list : [];
+    } catch { return []; }
+}
+
+function base64ToFile(b64, format) {
+    const fmt = (format || '').toLowerCase();
+    let mime = 'image/png', ext = 'png';
+    if (b64.startsWith('/9j/') || fmt === 'jpg' || fmt === 'jpeg') { mime = 'image/jpeg'; ext = 'jpg'; }
+    else if (b64.startsWith('UklGR') || fmt === 'webp') { mime = 'image/webp'; ext = 'webp'; }
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], `avatar.${ext}`, { type: mime });
+}
+
+async function generateImage(prompt, signal) {
+    const s = settings();
+    const r = await fetch('/api/openrouter/image/generate', {
+        method: 'POST',
+        headers: ctx().getRequestHeaders(),
+        signal,
+        body: JSON.stringify({ model: s.imgModel, prompt, aspect_ratio: s.imgAspect }),
+    });
+    if (!r.ok) {
+        let detail = '';
+        try { detail = (await r.json())?.error ?? ''; } catch { /* plain status */ }
+        throw new Error(detail || `The image model failed (HTTP ${r.status}). It may have refused the prompt (moderation) or this model may not work through SillyTavern — try another model or soften the prompt.`);
+    }
+    const data = await r.json();
+    if (!data?.image) throw new Error('The image model returned no image.');
+    return base64ToFile(data.image, data.format);
+}
+
+/** Who the avatar is for. */
+function avatarTarget(kind) {
+    const c = ctx();
+    if (kind === 'persona') {
+        let id = document.querySelector('#user_avatar_block .avatar-container.selected')?.getAttribute('data-avatar-id');
+        const personas = c.powerUserSettings?.personas ?? {};
+        if (!id) id = Object.keys(personas).find(k => personas[k] === c.name1);
+        return {
+            kind, id,
+            name: document.getElementById('your_name')?.textContent?.trim() || c.name1 || 'Persona',
+            context: `### Persona name\n${c.name1 || ''}\n\n### Persona description\n${val('persona_description')}`,
+        };
+    }
+    const desc = val('description_textarea');
+    const parts = [
+        ['Character name', val('character_name_pole')],
+        ['Description', desc.length > 9000 ? desc.slice(0, 9000) + '\n[...]' : desc],
+        ['Personality', val('personality_textarea')],
+        ['Scenario', val('scenario_pole').slice(0, 2000)],
+    ].filter(([, v]) => v && v.trim()).map(([k, v]) => `### ${k}\n${v.trim()}`);
+    return { kind, name: val('character_name_pole') || 'Character', context: parts.join('\n\n') };
+}
+
+async function applyAvatar(target, file) {
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    if (target.kind === 'persona') {
+        if (!target.id) throw new Error('Could not find the current persona. Select it in Persona Management first.');
+        const overwrite = document.getElementById('avatar_upload_overwrite');
+        const input = document.getElementById('avatar_upload_file');
+        if (!overwrite || !input) throw new Error('Persona upload form not found.');
+        overwrite.value = target.id;
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+        const input = document.getElementById('add_avatar_button');
+        if (!input) throw new Error('Character avatar input not found.');
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+}
+
+function openAvatarMaker(kind) {
+    closeModal();
+    const s = settings();
+    const c = ctx();
+    if (kind === 'character' && c.characterId === undefined && !val('character_name_pole')) return toast('warning', 'Open a character first.');
+    const target = avatarTarget(kind);
+    if (!target.context.replace(/###.*\n/g, '').trim()) return toast('warning', 'The description is empty — write a description first, the prompt is built from it.');
+
+    const state = { busy: false, abort: null, images: [], selected: -1, promptMessages: [] };
+
+    // ---- header
+    const closeBtn = el('div', { class: 'cm-icon-btn fa-solid fa-xmark', title: 'Close (Esc)', onclick: () => tryClose() });
+    const header = el('div', { class: 'cm-header' },
+        el('div', { class: 'cm-title' }, el('i', { class: 'fa-solid fa-palette' }), el('span', { text: ` Avatar: ${target.name}` }),
+            el('span', { class: 'cm-sub', text: kind === 'persona' ? ' — persona' : ' — character' })),
+        el('div', { class: 'cm-header-right' }, closeBtn));
+
+    // ---- options
+    const styleSel = el('select', { class: 'text_pole' }, ...Object.entries(STYLES).map(([k, v]) => el('option', { value: k, text: v.label })));
+    styleSel.value = s.imgStyle in STYLES ? s.imgStyle : 'auto';
+    styleSel.addEventListener('change', () => { s.imgStyle = styleSel.value; save(); });
+    const modelSel = el('select', { class: 'text_pole' }, el('option', { value: s.imgModel, text: s.imgModel }));
+    fetchImageModels().then(list => {
+        if (!list.length) return;
+        modelSel.replaceChildren(...list.map(m => el('option', { value: m.value, text: m.text })));
+        if (!list.some(m => m.value === s.imgModel)) modelSel.prepend(el('option', { value: s.imgModel, text: `${s.imgModel} (not listed)` }));
+        modelSel.value = s.imgModel;
+    });
+    modelSel.addEventListener('change', () => { s.imgModel = modelSel.value; save(); });
+    const aspectSel = el('select', { class: 'text_pole' }, ...['2:3', '3:4', '1:1', '4:5'].map(a => el('option', { value: a, text: a })));
+    aspectSel.value = s.imgAspect;
+    aspectSel.addEventListener('change', () => { s.imgAspect = aspectSel.value; save(); });
+    const wishes = el('input', { type: 'text', class: 'text_pole', placeholder: 'Extra wishes (optional): e.g. night city background, smiling, holding a sword' });
+    const opts = el('div', { class: 'cm-av-opts' },
+        el('label', {}, el('span', { text: 'Style' }), styleSel),
+        el('label', {}, el('span', { text: 'Image model' }), modelSel),
+        el('label', {}, el('span', { text: 'Format' }), aspectSel));
+
+    // ---- prompt
+    const promptTa = el('textarea', { class: 'text_pole cm-av-prompt', rows: '5', placeholder: 'Press "Write prompt" — or type your own prompt here.' });
+    const writeBtn = el('div', { class: 'menu_button cm-small', onclick: () => writePrompt() }, el('i', { class: 'fa-solid fa-pen-nib' }), ' Write prompt');
+    const fixIn = el('input', { type: 'text', class: 'text_pole', placeholder: 'Change the prompt: e.g. "make the hair longer", "add rain"' });
+    fixIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); writePrompt(fixIn.value.trim()); } });
+    const fixBtn = el('div', { class: 'menu_button cm-small', title: 'Ask the model to change the prompt', onclick: () => writePrompt(fixIn.value.trim()) }, el('i', { class: 'fa-solid fa-wand-magic-sparkles' }));
+    const promptBox = el('div', { class: 'cm-av-section' },
+        el('div', { class: 'cm-row' }, el('b', { text: 'Prompt' }), writeBtn),
+        promptTa,
+        el('div', { class: 'cm-av-fix' }, fixIn, fixBtn));
+
+    // ---- image
+    const imgView = el('div', { class: 'cm-av-view' }, el('div', { class: 'cm-muted', text: 'The image will appear here.' }));
+    const thumbs = el('div', { class: 'cm-av-thumbs' });
+
+    // ---- footer
+    const status = el('div', { class: 'cm-status' });
+    const stopBtn = el('div', { class: 'menu_button cm-hidden', onclick: () => state.abort?.abort() }, el('i', { class: 'fa-solid fa-stop' }), ' Stop');
+    const genBtn = el('div', { class: 'menu_button', onclick: () => generate() }, el('i', { class: 'fa-solid fa-image' }), ' Generate');
+    const dlBtn = el('div', { class: 'menu_button disabled', title: 'Download', onclick: () => download() }, el('i', { class: 'fa-solid fa-download' }));
+    const setBtn = el('div', { class: 'menu_button cm-apply disabled', onclick: () => setAvatar() }, el('i', { class: 'fa-solid fa-check' }), ' Set as avatar');
+    const footer = el('div', { class: 'cm-footer' }, status, el('div', { class: 'cm-footer-btns' }, stopBtn, dlBtn, genBtn, setBtn));
+
+    const body = el('div', { class: 'cm-log cm-av-body' }, opts, wishes, promptBox, imgView, thumbs);
+    const dialog = el('div', { class: 'cm-dialog' }, header, body, footer);
+    const root = el('dialog', { class: 'cm-overlay' }, dialog);
+    root.addEventListener('mousedown', e => { if (e.target === root) tryClose(); });
+    root.addEventListener('cancel', e => { e.preventDefault(); tryClose(); });
+    document.body.append(root);
+    root.showModal();
+    openModal = { root, abort: null };
+
+    async function tryClose() {
+        if (state.busy) state.abort?.abort();
+        if (state.images.length && !state.applied) {
+            const ok = await ctx().Popup.show.confirm('Close without setting the avatar?', 'The generated images will be lost (use Download to keep them).');
+            if (!ok) return;
+        }
+        closeModal();
+    }
+
+    function busy(b, text = '') {
+        state.busy = b;
+        stopBtn.classList.toggle('cm-hidden', !b);
+        [genBtn, writeBtn, fixBtn].forEach(x => x.classList.toggle('disabled', b));
+        status.textContent = text;
+        status.classList.toggle('cm-working', b);
+    }
+
+    function buildSystem() {
+        const tpl = (s.imgPrompt && s.imgPrompt.trim()) ? s.imgPrompt : DEFAULT_IMG_PROMPT;
+        return tpl.replaceAll('{{style}}', STYLES[styleSel.value]?.text ?? STYLES.auto.text);
+    }
+
+    async function writePrompt(change = '') {
+        if (state.busy) return;
+        const ac = new AbortController();
+        state.abort = ac; openModal.abort = ac;
+        busy(true, change ? 'Changing the prompt…' : 'Writing the prompt…');
+        try {
+            let messages;
+            if (change && promptTa.value.trim()) {
+                messages = [
+                    { role: 'system', content: buildSystem() },
+                    { role: 'user', content: `${target.context}\n\nCurrent image prompt:\n${promptTa.value.trim()}\n\nChange it: ${change}\nOutput the full new prompt only.` },
+                ];
+            } else {
+                const w = wishes.value.trim();
+                messages = [
+                    { role: 'system', content: buildSystem() },
+                    { role: 'user', content: `${target.context}${w ? `\n\n### Extra wishes for the picture\n${w}` : ''}\n\nWrite the image prompt now.` },
+                ];
+            }
+            const out = await callModel(messages, ac.signal, (text) => { promptTa.value = cleanOutput(text); }, 2500);
+            promptTa.value = out.replace(/^["']|["']$/g, '').trim();
+            fixIn.value = '';
+            busy(false, 'Prompt ready — edit it if you like, then press Generate.');
+        } catch (err) {
+            busy(false, '');
+            if (!(ac.signal.aborted || err?.name === 'AbortError')) toast('error', `Prompt failed: ${err?.message || err}`);
+        }
+    }
+
+    function show(i) {
+        state.selected = i;
+        const item = state.images[i];
+        imgView.replaceChildren(el('img', { src: item.url, alt: 'generated avatar' }));
+        [...thumbs.children].forEach((t, j) => t.classList.toggle('active', j === i));
+        setBtn.classList.remove('disabled');
+        dlBtn.classList.remove('disabled');
+        genBtn.replaceChildren(el('i', { class: 'fa-solid fa-rotate' }), ' Regenerate');
+    }
+
+    async function generate() {
+        if (state.busy) return;
+        if (!promptTa.value.trim()) await writePrompt();
+        const prompt = promptTa.value.trim();
+        if (!prompt) return;
+        const ac = new AbortController();
+        state.abort = ac; openModal.abort = ac;
+        const started = Date.now();
+        busy(true, 'Generating the image…');
+        const timer = setInterval(() => { status.textContent = `Generating the image… ${Math.round((Date.now() - started) / 1000)}s`; }, 1000);
+        try {
+            const file = await generateImage(prompt, ac.signal);
+            const url = URL.createObjectURL(file);
+            state.images.push({ file, url, prompt });
+            const i = state.images.length - 1;
+            thumbs.append(el('img', { src: url, title: 'Show this one', onclick: () => show(i) }));
+            show(i);
+            busy(false, `Done in ${Math.round((Date.now() - started) / 1000)}s`);
+        } catch (err) {
+            busy(false, '');
+            if (!(ac.signal.aborted || err?.name === 'AbortError')) toast('error', err?.message || String(err));
+        } finally {
+            clearInterval(timer);
+        }
+    }
+
+    function download() {
+        const item = state.images[state.selected];
+        if (!item) return;
+        const a = el('a', { href: item.url, download: `${target.name.replace(/[^\w\- ]+/g, '_') || 'avatar'}.${item.file.name.split('.').pop()}` });
+        document.body.append(a); a.click(); a.remove();
+    }
+
+    async function setAvatar() {
+        const item = state.images[state.selected];
+        if (!item) return;
+        try {
+            state.applied = true;
+            closeModal(); // SillyTavern now shows its own crop dialog
+            await applyAvatar(target, item.file);
+            toast('success', 'Adjust the crop and confirm — the avatar will be saved.');
+        } catch (err) {
+            toast('error', err?.message || String(err));
+        }
+    }
+}
+
+function addAvatarButtons() {
+    const charBlock = document.querySelector('#avatar_controls .form_create_bottom_buttons_block');
+    if (charBlock && !document.getElementById('cm_char_avatar_btn')) {
+        const b = el('div', { id: 'cm_char_avatar_btn', class: 'menu_button fa-solid fa-palette', title: 'Generate avatar with AI (Character Maker)', onclick: () => openAvatarMaker('character') });
+        const ref = document.getElementById('export_button');
+        ref ? ref.before(b) : charBlock.append(b);
+    }
+    const personaBlock = document.querySelector('.persona_controls_buttons_block');
+    if (personaBlock && !document.getElementById('cm_persona_avatar_btn')) {
+        const b = el('div', { id: 'cm_persona_avatar_btn', class: 'menu_button fa-solid fa-palette', title: 'Generate persona image with AI (Character Maker)', onclick: () => openAvatarMaker('persona') });
+        const ref = document.getElementById('persona_set_image_button');
+        ref ? ref.after(b) : personaBlock.append(b);
+    }
+}
+
+// --------------------------------------------------------------------------------------------
 // Settings panel
 // --------------------------------------------------------------------------------------------
 
@@ -977,6 +1284,12 @@ function buildSettingsPanel() {
     const tReset = el('div', { class: 'menu_button cm-small', onclick: () => { s.tPrompt = ''; tTa.value = DEFAULT_TRANSLATE_PROMPT; save(); } },
         el('i', { class: 'fa-solid fa-rotate-left' }), ' Reset');
 
+    const iTa = el('textarea', { class: 'text_pole textarea_compact', rows: '6' });
+    iTa.value = (s.imgPrompt && s.imgPrompt.trim()) ? s.imgPrompt : DEFAULT_IMG_PROMPT;
+    iTa.addEventListener('input', () => { s.imgPrompt = iTa.value === DEFAULT_IMG_PROMPT ? '' : iTa.value; save(); });
+    const iReset = el('div', { class: 'menu_button cm-small', onclick: () => { s.imgPrompt = ''; iTa.value = DEFAULT_IMG_PROMPT; save(); } },
+        el('i', { class: 'fa-solid fa-rotate-left' }), ' Reset');
+
     const panel = el('div', { id: 'cm-settings', class: 'cm-settings' },
         el('div', { class: 'inline-drawer' },
             el('div', { class: 'inline-drawer-toggle inline-drawer-header' },
@@ -1001,6 +1314,11 @@ function buildSettingsPanel() {
                 el('label', { text: 'Auto-translate' }), autoSel,
                 el('small', { class: 'cm-muted', text: 'Do not enable auto mode in the built-in Chat Translation at the same time.' }),
                 el('div', { class: 'cm-row' }, el('label', { text: 'Translation prompt' }), tReset), tTa,
+                el('hr'),
+                el('b', { text: '🎨 Avatars' }),
+                el('small', { class: 'cm-muted', text: 'The 🎨 button next to the character avatar buttons and in Persona Management. Image model, style and format are chosen in the window. The prompt is written by the editor profile.' }),
+                el('div', { class: 'cm-row' }, el('label', { text: 'Avatar prompt template' }), iReset), iTa,
+                el('small', { class: 'cm-muted', text: '{{style}} is replaced with the chosen style.' }),
             )));
     container.append(panel);
 }
@@ -1014,6 +1332,7 @@ function buildSettingsPanel() {
     buildSettingsPanel();
     injectButtons();
     try { initTranslation(); } catch (err) { console.error(LOG, 'translation init failed', err); }
+    try { addAvatarButtons(); } catch (err) { console.error(LOG, 'avatar buttons failed', err); }
     // Watch for editor panels / popups being (re)built. Mutations inside the chat and the
     // message box are ignored: they happen on every streamed token and every keystroke,
     // and re-scanning the page that often makes phones lag.

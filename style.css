@@ -364,3 +364,99 @@
     margin: 12px 0 6px;
     opacity: 0.3;
 }
+
+/* ---------- avatar maker */
+
+.cm-av-body {
+    gap: 10px;
+}
+
+.cm-av-opts {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.cm-av-opts label {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 130px;
+    font-size: 0.85em;
+    gap: 2px;
+}
+
+.cm-av-opts select {
+    margin: 0 !important;
+}
+
+.cm-av-section {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.cm-av-prompt {
+    resize: vertical;
+    margin: 0 !important;
+}
+
+.cm-av-fix {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.cm-av-fix input {
+    flex: 1;
+    margin: 0 !important;
+}
+
+.cm-av-view {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 200px;
+    border: 1px dashed var(--SmartThemeBorderColor, #555);
+    border-radius: 10px;
+    padding: 6px;
+}
+
+.cm-av-view img {
+    max-width: 100%;
+    max-height: 55vh;
+    border-radius: 8px;
+    object-fit: contain;
+}
+
+.cm-av-thumbs {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.cm-av-thumbs img {
+    width: 56px;
+    height: 56px;
+    object-fit: cover;
+    border-radius: 6px;
+    cursor: pointer;
+    opacity: 0.6;
+    border: 2px solid transparent;
+}
+
+.cm-av-thumbs img.active {
+    opacity: 1;
+    border-color: var(--SmartThemeQuoteColor, #e18a24);
+}
+
+.cm-footer .menu_button.disabled {
+    opacity: 0.4;
+    pointer-events: none;
+}
+
+@media (max-width: 768px) {
+    .cm-footer {
+        flex-wrap: wrap;
+    }
+}

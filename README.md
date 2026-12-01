@@ -22,6 +22,15 @@ A SillyTavern extension for editing or creating character card fields with an LL
 - Uses an LLM through a connection profile (a fast, cheap model is enough), so it keeps formatting, slang and tone and does not censor. The translation prompt can be edited.
 - Do not turn on auto mode in SillyTavern's built-in Chat Translation at the same time.
 
+### 🎨 Avatar generator
+
+- A 🎨 button among the character's buttons (next to Export) and in Persona Management (next to "Change Persona Image").
+- The editor model reads the card or persona description and writes an image prompt. The default template asks for a clothed, safe-for-work portrait in an avatar format, with no text on the image.
+- **Style:** *Auto* (inferred from the card: furry art for anthros, anime for anime settings, semi-realistic for ordinary humans), or Anime / Furry / Semi-realistic / Realistic photo / Painterly.
+- You can edit the prompt yourself or ask the model to change it ("add rain"), then **Generate** through an OpenRouter image model (your OpenRouter key from SillyTavern is used).
+- **Regenerate** as often as you like; earlier images stay as thumbnails. **Set as avatar** opens SillyTavern's own crop dialog and saves the image; **Download** saves it as a file.
+- Image models on OpenRouter are moderated, so explicit images are not possible. Some models that need OpenRouter's separate images API do not work through SillyTavern; if one fails, pick another model.
+
 ## Installation
 
 Extensions → Install extension → paste:
