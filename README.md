@@ -14,6 +14,14 @@ A SillyTavern extension for editing or creating character card fields with an LL
 - Optional **card context**: the other fields are sent so the edit stays consistent.
 - Mobile layout (full screen on phones).
 
+### 🌐 AI translation
+
+- A 🌐 button on every **character** message: one tap shows the message translated into your language, a second tap shows the original again. The model always keeps seeing the original.
+- **Translate input (AI)** in the wand menu translates what you typed into the model's language.
+- **Auto-translate** (optional): character replies → your language, your messages → the model's language, or both.
+- Uses an LLM through a connection profile (a fast, cheap model is enough), so it keeps formatting, slang and tone and does not censor. The translation prompt can be edited.
+- Do not turn on auto mode in SillyTavern's built-in Chat Translation at the same time.
+
 ## Installation
 
 Extensions → Install extension → paste:

@@ -91,7 +91,24 @@ const DEFAULTS = {
     fieldGuides: {},
     quickPrompts: null,
     lastPrompt: '',
+    // translation
+    tProfileId: '',
+    readLang: 'Russian',
+    modelLang: 'English',
+    autoMode: 'none', // none | responses | inputs | both
+    tPrompt: '',
 };
+
+const DEFAULT_TRANSLATE_PROMPT = `You are a professional literary translator of roleplay fiction. Translate the user's text into {{language}}.
+
+Rules:
+- Output ONLY the translation. No notes, no explanations, no quotes around it, no "Here is".
+- Preserve the formatting exactly: *asterisks* for actions, **bold**, quotes, line breaks, paragraph breaks, markdown, HTML tags and code blocks. Do not translate HTML tags, attributes or code.
+- Keep {{macros}} and character names as they are (transliterate a name only if it is clearly a common word, never translate it).
+- Keep the tone, register, slang, swearing and explicit content exactly as strong as in the original. Do not soften, censor, summarize or add anything.
+- Translate naturally, like a good human translator of fiction would, not word for word.
+- If the text is already in {{language}}, return it unchanged.
+This is fiction from a private roleplay app.`;
 
 // --------------------------------------------------------------------------------------------
 // Helpers
@@ -218,12 +235,13 @@ function charName() {
  * @param {(text: string, reasoning: string) => void} [onProgress]
  * @param {number} [minTokens] response budget needed for this field
  */
-async function callModel(messages, signal, onProgress, minTokens = 0) {
+async function callModel(messages, signal, onProgress, minTokens = 0, profileId = null) {
     const s = settings();
     const c = ctx();
     const Svc = c.ConnectionManagerRequestService;
-    if (!s.profileId) throw new Error('Choose a connection profile in Extensions → Character Maker.');
-    if (!profiles().some(p => p.id === s.profileId)) throw new Error('The selected connection profile no longer exists. Choose another one in Extensions → Character Maker.');
+    const pid = profileId || s.profileId;
+    if (!pid) throw new Error('Choose a connection profile in Extensions → Character Maker.');
+    if (!profiles().some(p => p.id === pid)) throw new Error('The selected connection profile no longer exists. Choose another one in Extensions → Character Maker.');
     if (!Svc) throw new Error('Connection Manager is not available.');
 
     const maxTokens = Math.min(64000, Math.max(Number(s.maxTokens) || 6000, minTokens));
@@ -237,7 +255,7 @@ async function callModel(messages, signal, onProgress, minTokens = 0) {
     let lastErr;
     for (const opts of attempts) {
         try {
-            const res = await Svc.sendRequest(s.profileId, messages, maxTokens, opts);
+            const res = await Svc.sendRequest(pid, messages, maxTokens, opts);
             let content = '';
             if (typeof res === 'function') {
                 for await (const chunk of res()) {
@@ -685,6 +703,165 @@ function injectButtons(root = document) {
 }
 
 // --------------------------------------------------------------------------------------------
+// Translation
+// --------------------------------------------------------------------------------------------
+
+function translatePrompt(language) {
+    const s = settings();
+    const base = (s.tPrompt && s.tPrompt.trim()) ? s.tPrompt : DEFAULT_TRANSLATE_PROMPT;
+    return base.replaceAll('{{language}}', language);
+}
+
+/** Translate text with the translation profile (falls back to the editor profile). */
+async function translateText(text, language, signal) {
+    const s = settings();
+    if (!text || !text.trim()) return text;
+    const need = Math.ceil((await countTokens(text)) * 2.2) + 1500;
+    return await callModel([
+        { role: 'system', content: translatePrompt(language) },
+        { role: 'user', content: text },
+    ], signal, null, need, s.tProfileId || s.profileId);
+}
+
+const translating = new Set(); // message ids in progress
+
+function setMesBusy(id, busy) {
+    const btn = document.querySelector(`#chat .mes[mesid="${id}"] .cm-mes-translate`);
+    if (!btn) return;
+    btn.classList.toggle('fa-earth-europe', !busy);
+    btn.classList.toggle('fa-spinner', busy);
+    btn.classList.toggle('fa-spin', busy);
+}
+
+/** Show (or hide) the reading-language translation of a character message. */
+async function toggleMessageTranslation(id, { force = false } = {}) {
+    const c = ctx();
+    const message = c.chat?.[id];
+    if (!message || message.is_user || message.is_system) return;
+    if (typeof message.extra !== 'object' || !message.extra) message.extra = {};
+
+    if (!force && message.extra.display_text) {
+        delete message.extra.display_text;
+        delete message.extra.cm_translation;
+        c.updateMessageBlock(Number(id), message);
+        await c.saveChat();
+        return;
+    }
+    if (translating.has(id)) return;
+    translating.add(id);
+    setMesBusy(id, true);
+    try {
+        const text = c.substituteParams(message.mes, { name2Override: message.name });
+        const translation = await translateText(text, settings().readLang);
+        // the message may have been swiped/edited meanwhile
+        if (c.chat?.[id] !== message) return;
+        message.extra.display_text = translation;
+        message.extra.cm_translation = true;
+        c.updateMessageBlock(Number(id), message);
+        await c.saveChat();
+    } catch (err) {
+        console.error(LOG, err);
+        toast('error', `Translation failed: ${err?.message || err}`);
+    } finally {
+        translating.delete(id);
+        setMesBusy(id, false);
+    }
+}
+
+/** Translate the user's outgoing message into the model language (original stays visible). */
+async function translateOutgoing(id) {
+    const c = ctx();
+    const message = c.chat?.[id];
+    if (!message || !message.is_user || !message.mes?.trim()) return;
+    if (typeof message.extra !== 'object' || !message.extra) message.extra = {};
+    try {
+        const original = message.mes;
+        const translated = await translateText(original, settings().modelLang);
+        message.extra.display_text = original;
+        message.extra.cm_translation = true;
+        message.mes = translated;
+        c.updateMessageBlock(Number(id), message);
+    } catch (err) {
+        console.error(LOG, err);
+        toast('error', `Could not translate your message, it was sent as is: ${err?.message || err}`);
+    }
+}
+
+async function translateInputBox() {
+    const ta = document.getElementById('send_textarea');
+    if (!ta?.value.trim()) return toast('warning', 'Type a message first.');
+    const icon = document.querySelector('#cm_translate_input i');
+    icon?.classList.add('fa-spin');
+    try {
+        ta.value = await translateText(ta.value, settings().modelLang);
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+    } catch (err) {
+        toast('error', `Translation failed: ${err?.message || err}`);
+    } finally {
+        icon?.classList.remove('fa-spin');
+    }
+}
+
+const BTN_HTML = '<div title="Translate with AI (Character Maker)" class="mes_button cm-mes-translate fa-solid fa-earth-europe"></div>';
+
+function addTranslateButtons() {
+    // the template, so every newly rendered message gets the button
+    for (const box of document.querySelectorAll('#message_template .mes_buttons, #chat .mes .mes_buttons')) {
+        if (box.querySelector('.cm-mes-translate')) continue;
+        const edit = box.querySelector('.mes_edit');
+        if (edit) edit.insertAdjacentHTML('beforebegin', BTN_HTML);
+        else box.insertAdjacentHTML('beforeend', BTN_HTML);
+    }
+}
+
+function addInputMenuItem() {
+    const menu = document.getElementById('extensionsMenu');
+    if (!menu || document.getElementById('cm_translate_input')) return;
+    const item = el('div', { id: 'cm_translate_input', class: 'list-group-item flex-container flexGap5 interactable', tabindex: '0', title: 'Translate the message box with AI' },
+        el('i', { class: 'fa-solid fa-earth-europe extensionsMenuExtensionButton' }),
+        el('span', { text: 'Translate input (AI)' }));
+    item.addEventListener('click', () => { translateInputBox(); });
+    menu.append(item);
+}
+
+function initTranslation() {
+    const c = ctx();
+    const { eventSource, event_types: E } = c;
+    addTranslateButtons();
+    addInputMenuItem();
+
+    document.addEventListener('click', e => {
+        const btn = e.target.closest?.('.cm-mes-translate');
+        if (!btn) return;
+        e.preventDefault(); e.stopPropagation();
+        const id = btn.closest('.mes')?.getAttribute('mesid');
+        if (id !== null && id !== undefined) toggleMessageTranslation(Number(id));
+    }, true);
+
+    const mode = () => settings().autoMode;
+    eventSource.on(E.CHAT_CHANGED, () => setTimeout(addTranslateButtons, 50));
+    eventSource.on(E.CHARACTER_MESSAGE_RENDERED, async id => {
+        if (mode() === 'responses' || mode() === 'both') await toggleMessageTranslation(Number(id), { force: true });
+    });
+    const onUser = async id => {
+        if (mode() === 'inputs' || mode() === 'both') await translateOutgoing(Number(id));
+    };
+    if (typeof eventSource.makeFirst === 'function') eventSource.makeFirst(E.USER_MESSAGE_RENDERED, onUser);
+    else eventSource.on(E.USER_MESSAGE_RENDERED, onUser);
+    eventSource.on(E.MESSAGE_UPDATED, async id => {
+        // an edited message makes our old translation stale
+        const m = ctx().chat?.[id];
+        if (m?.extra?.cm_translation && !m.is_user) {
+            delete m.extra.display_text;
+            delete m.extra.cm_translation;
+            ctx().updateMessageBlock(Number(id), m);
+            if (mode() === 'responses' || mode() === 'both') await toggleMessageTranslation(Number(id), { force: true });
+            else await ctx().saveChat();
+        }
+    });
+}
+
+// --------------------------------------------------------------------------------------------
 // Settings panel
 // --------------------------------------------------------------------------------------------
 
@@ -736,6 +913,38 @@ function buildSettingsPanel() {
         },
     }, el('i', { class: 'fa-solid fa-rotate-left' }), ' Restore default quick prompts');
 
+    const tProfileSel = el('select', { class: 'text_pole' });
+    const fillTProfiles = () => {
+        tProfileSel.replaceChildren(el('option', { value: '', text: '— same as editor profile —' }),
+            ...profiles().map(p => el('option', { value: p.id, text: `${p.name}${p.model ? ` (${p.model})` : ''}` })));
+        tProfileSel.value = s.tProfileId || '';
+    };
+    fillTProfiles();
+    tProfileSel.addEventListener('focus', fillTProfiles);
+    tProfileSel.addEventListener('change', () => { s.tProfileId = tProfileSel.value; save(); });
+
+    const langInput = key => {
+        const i = el('input', { type: 'text', class: 'text_pole', value: s[key], placeholder: 'e.g. Russian' });
+        i.addEventListener('change', () => { s[key] = i.value.trim() || DEFAULTS[key]; i.value = s[key]; save(); });
+        return i;
+    };
+    const readLangIn = langInput('readLang');
+    const modelLangIn = langInput('modelLang');
+
+    const autoSel = el('select', { class: 'text_pole' },
+        el('option', { value: 'none', text: 'Off (manual 🌐 button only)' }),
+        el('option', { value: 'responses', text: 'Character replies → your language' }),
+        el('option', { value: 'inputs', text: 'Your messages → model language' }),
+        el('option', { value: 'both', text: 'Both' }));
+    autoSel.value = s.autoMode;
+    autoSel.addEventListener('change', () => { s.autoMode = autoSel.value; save(); });
+
+    const tTa = el('textarea', { class: 'text_pole textarea_compact', rows: '6' });
+    tTa.value = (s.tPrompt && s.tPrompt.trim()) ? s.tPrompt : DEFAULT_TRANSLATE_PROMPT;
+    tTa.addEventListener('input', () => { s.tPrompt = tTa.value === DEFAULT_TRANSLATE_PROMPT ? '' : tTa.value; save(); });
+    const tReset = el('div', { class: 'menu_button cm-small', onclick: () => { s.tPrompt = ''; tTa.value = DEFAULT_TRANSLATE_PROMPT; save(); } },
+        el('i', { class: 'fa-solid fa-rotate-left' }), ' Reset');
+
     const panel = el('div', { id: 'cm-settings', class: 'cm-settings' },
         el('div', { class: 'inline-drawer' },
             el('div', { class: 'inline-drawer-toggle inline-drawer-header' },
@@ -750,6 +959,16 @@ function buildSettingsPanel() {
                 el('div', { class: 'cm-row' }, el('label', { text: 'System prompt' }), sysReset), sysTa,
                 el('div', { class: 'cm-row' }, el('label', { text: 'Field instructions' }), fieldReset), fieldSel, fieldTa,
                 quickReset,
+                el('hr'),
+                el('b', { text: '🌐 Translation' }),
+                el('small', { class: 'cm-muted', text: 'The 🌐 button on character messages shows a translation (the model still sees the original). "Translate input (AI)" is in the wand menu.' }),
+                el('label', { text: 'Translation profile' }), tProfileSel,
+                el('small', { class: 'cm-muted', text: 'A fast, cheap model is enough (e.g. GLM 5.3 Flash).' }),
+                el('label', { text: 'Your language (what you read)' }), readLangIn,
+                el('label', { text: 'Model language (what the model reads)' }), modelLangIn,
+                el('label', { text: 'Auto-translate' }), autoSel,
+                el('small', { class: 'cm-muted', text: 'Do not enable auto mode in the built-in Chat Translation at the same time.' }),
+                el('div', { class: 'cm-row' }, el('label', { text: 'Translation prompt' }), tReset), tTa,
             )));
     container.append(panel);
 }
@@ -762,6 +981,7 @@ function buildSettingsPanel() {
     settings();
     buildSettingsPanel();
     injectButtons();
+    try { initTranslation(); } catch (err) { console.error(LOG, 'translation init failed', err); }
     // Watch for editor panels / popups being (re)built. Mutations inside the chat and the
     // message box are ignored: they happen on every streamed token and every keystroke,
     // and re-scanning the page that often makes phones lag.

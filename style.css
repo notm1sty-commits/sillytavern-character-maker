@@ -352,3 +352,15 @@
     border: 1px solid rgba(100, 150, 255, 0.35);
     white-space: pre-wrap;
 }
+
+/* ---------- translation */
+
+.mes[is_user="true"] .cm-mes-translate,
+.mes[is_system="true"] .cm-mes-translate {
+    display: none !important;
+}
+
+.cm-settings hr {
+    margin: 12px 0 6px;
+    opacity: 0.3;
+}
