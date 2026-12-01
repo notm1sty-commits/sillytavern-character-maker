@@ -762,11 +762,22 @@ function buildSettingsPanel() {
     settings();
     buildSettingsPanel();
     injectButtons();
-    let scheduled = false;
-    const obs = new MutationObserver(() => {
-        if (scheduled) return;
-        scheduled = true;
-        requestAnimationFrame(() => { scheduled = false; injectButtons(); });
+    // Watch for editor panels / popups being (re)built. Mutations inside the chat and the
+    // message box are ignored: they happen on every streamed token and every keystroke,
+    // and re-scanning the page that often makes phones lag.
+    const chat = document.getElementById('chat');
+    const sendForm = document.getElementById('send_form');
+    let timer = null;
+    const obs = new MutationObserver(records => {
+        if (timer) return;
+        const relevant = records.some(r => {
+            const t = r.target;
+            if (chat?.contains(t) || sendForm?.contains(t)) return false;
+            if (t.closest?.('.cm-overlay')) return false;
+            return true;
+        });
+        if (!relevant) return;
+        timer = setTimeout(() => { timer = null; injectButtons(); }, 250);
     });
     obs.observe(document.body, { childList: true, subtree: true });
     console.log(LOG, 'loaded');
