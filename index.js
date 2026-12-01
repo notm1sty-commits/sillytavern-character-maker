@@ -725,6 +725,26 @@ async function translateText(text, language, signal) {
 
 const translating = new Set(); // message ids in progress
 
+/** Small fast string hash (cyrb53) — used to tell whether a cached translation is still valid. */
+function hash(str) {
+    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 2654435761);
+        h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+/** Cached translation of this exact text into this language, if any (stored in the chat file). */
+function cachedTranslation(message, text, language) {
+    const c = message.extra?.cm_tr_cache;
+    if (c && c.lang === language && c.src === hash(text) && typeof c.text === 'string') return c.text;
+    return null;
+}
+
 function setMesBusy(id, busy) {
     const btn = document.querySelector(`#chat .mes[mesid="${id}"] .cm-mes-translate`);
     if (!btn) return;
@@ -741,8 +761,19 @@ async function toggleMessageTranslation(id, { force = false } = {}) {
     if (typeof message.extra !== 'object' || !message.extra) message.extra = {};
 
     if (!force && message.extra.display_text) {
+        // back to the original — the translation stays cached for the next tap
         delete message.extra.display_text;
         delete message.extra.cm_translation;
+        c.updateMessageBlock(Number(id), message);
+        await c.saveChat();
+        return;
+    }
+    const language = settings().readLang;
+    const text = c.substituteParams(message.mes, { name2Override: message.name });
+    const cached = cachedTranslation(message, text, language);
+    if (cached !== null) {
+        message.extra.display_text = cached;
+        message.extra.cm_translation = true;
         c.updateMessageBlock(Number(id), message);
         await c.saveChat();
         return;
@@ -751,12 +782,12 @@ async function toggleMessageTranslation(id, { force = false } = {}) {
     translating.add(id);
     setMesBusy(id, true);
     try {
-        const text = c.substituteParams(message.mes, { name2Override: message.name });
-        const translation = await translateText(text, settings().readLang);
+        const translation = await translateText(text, language);
         // the message may have been swiped/edited meanwhile
-        if (c.chat?.[id] !== message) return;
+        if (c.chat?.[id] !== message || c.substituteParams(message.mes, { name2Override: message.name }) !== text) return;
         message.extra.display_text = translation;
         message.extra.cm_translation = true;
+        message.extra.cm_tr_cache = { lang: language, src: hash(text), text: translation };
         c.updateMessageBlock(Number(id), message);
         await c.saveChat();
     } catch (err) {
@@ -851,6 +882,7 @@ function initTranslation() {
     eventSource.on(E.MESSAGE_UPDATED, async id => {
         // an edited message makes our old translation stale
         const m = ctx().chat?.[id];
+        if (m && !m.is_user) delete m.extra?.cm_tr_cache;
         if (m?.extra?.cm_translation && !m.is_user) {
             delete m.extra.display_text;
             delete m.extra.cm_translation;
