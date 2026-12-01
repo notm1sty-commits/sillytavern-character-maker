@@ -150,6 +150,15 @@ function el(tag, attrs = {}, ...children) {
     return e;
 }
 
+/** Native dialogs: always appear above our top-layer <dialog>, on every browser. */
+function askConfirm(title, text = '') {
+    return Promise.resolve(window.confirm(text ? `${title}\n\n${text}` : title));
+}
+
+function askInput(title, def = '') {
+    return Promise.resolve(window.prompt(title, def));
+}
+
 function toast(type, msg) {
     try { toastr[type](msg, 'Character Maker'); } catch { console.log(LOG, msg); }
 }
@@ -441,7 +450,7 @@ function startSession(key, target) {
         onclick: async () => {
             const text = input.value.trim();
             if (!text) return toast('warning', 'Write a request first.');
-            const name = await ctx().Popup.show.input('Save quick prompt', 'Name:', text.slice(0, 40));
+            const name = await askInput('Name for the quick prompt:', text.slice(0, 40));
             if (!name) return;
             s.quickPrompts.push({ name: String(name), text });
             save(); fillQuick();
@@ -454,7 +463,7 @@ function startSession(key, target) {
         onclick: async () => {
             const i = Number(quickSelect.value);
             if (!quickSelect.value || !s.quickPrompts[i]) return toast('warning', 'Select a quick prompt first.');
-            const ok = await ctx().Popup.show.confirm('Delete quick prompt?', s.quickPrompts[i].name);
+            const ok = await askConfirm('Delete quick prompt?', s.quickPrompts[i].name);
             if (!ok) return;
             s.quickPrompts.splice(i, 1);
             save(); fillQuick();
@@ -512,7 +521,7 @@ function startSession(key, target) {
     async function tryClose() {
         if (state.busy) { state.abort?.abort(); }
         if (state.latest && !state.applied) {
-            const ok = await ctx().Popup.show.confirm('Close without applying?', 'The generated text will be lost.');
+            const ok = await askConfirm('Close without applying?', 'The generated text will be lost.');
             if (!ok) return;
         }
         closeModal();
@@ -1080,7 +1089,7 @@ function openAvatarMaker(kind) {
     async function tryClose() {
         if (state.busy) state.abort?.abort();
         if (state.images.length && !state.applied) {
-            const ok = await ctx().Popup.show.confirm('Close without setting the avatar?', 'The generated images will be lost (use Download to keep them).');
+            const ok = await askConfirm('Close without setting the avatar?', 'The generated images will be lost (use Download to keep them).');
             if (!ok) return;
         }
         closeModal();
@@ -1246,7 +1255,7 @@ function buildSettingsPanel() {
     const quickReset = el('div', {
         class: 'menu_button cm-small',
         onclick: async () => {
-            const ok = await ctx().Popup.show.confirm('Restore default quick prompts?', 'Your own quick prompts will be removed.');
+            const ok = await askConfirm('Restore default quick prompts?', 'Your own quick prompts will be removed.');
             if (!ok) return;
             s.quickPrompts = structuredClone(DEFAULT_QUICK); save(); toast('success', 'Quick prompts restored.');
         },
