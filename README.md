@@ -59,4 +59,4 @@ Requires SillyTavern 1.13+ with the Connection Manager extension enabled (it is 
 ### ✂️ Delete everything below
 
 - A ✂️ button in the message menu (⋯): deletes all messages **below** the chosen one. The chosen message stays. You get a confirmation with the count first.
-- Afterwards the chat is reloaded, so Summaryception drops summaries of the deleted turns and CharMemory moves its extraction pointer back. Memories CharMemory already extracted stay; remove the newest blocks in its memory manager if they describe the deleted part.
+- Afterwards Summaryception's verbatim window is restored: the newest turns become visible to the model again, and summaries that fall inside that window are dropped. The chat is then reloaded, so CharMemory moves its extraction pointer back. The same repair also runs automatically when you open a chat or delete messages in any other way; it does nothing on healthy chats. Memories CharMemory already extracted stay; remove the newest blocks in its memory manager if they describe the deleted part.

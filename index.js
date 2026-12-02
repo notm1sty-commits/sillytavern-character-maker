@@ -921,6 +921,9 @@ function initTranslation() {
 
     const mode = () => settings().autoMode;
     eventSource.on(E.CHAT_CHANGED, () => setTimeout(() => { addTranslateButtons(); addCutButtons(); }, 50));
+    // Fix chats left broken by earlier deletions (runs after Summaryception's own checks; no-op on healthy chats).
+    eventSource.on(E.CHAT_CHANGED, () => setTimeout(() => { repairSummaryception().catch(err => console.warn(LOG, err)); }, 2500));
+    eventSource.on(E.MESSAGE_DELETED, () => setTimeout(() => { repairSummaryception().catch(err => console.warn(LOG, err)); }, 500));
     eventSource.on(E.CHARACTER_MESSAGE_RENDERED, async id => {
         if (mode() === 'responses' || mode() === 'both') await toggleMessageTranslation(Number(id), { force: true });
     });
@@ -956,6 +959,69 @@ function addCutButtons() {
     }
 }
 
+/**
+ * After messages are deleted, Summaryception can be left with summaries (and hidden "ghost"
+ * messages) that reach into the last turns — then the model sees only summaries and no recent
+ * messages. This restores its verbatim window: the newest N assistant turns are visible again
+ * and the summaries covering them are dropped (they will be re-made when they get old).
+ * Returns the number of messages made visible again.
+ */
+async function repairSummaryception({ quiet = false } = {}) {
+    const c = ctx();
+    const store = c.chatMetadata?.summaryception;
+    const chat = c.chat;
+    if (!store || !Array.isArray(store.layers) || !Array.isArray(chat) || !chat.length) return 0;
+
+    const verbatim = Number(c.extensionSettings?.summaryception?.verbatimTurns) || 10;
+    const assistant = [];
+    for (let i = 0; i < chat.length; i++) {
+        const m = chat[i];
+        if (!m || m.is_user || !m.mes?.trim()) continue;
+        if (m.is_system && !m.extra?.sc_ghosted) continue; // real system / user-hidden messages
+        assistant.push(i);
+    }
+    // First message that must stay verbatim (and everything after it).
+    const boundary = assistant.length > verbatim ? assistant[assistant.length - verbatim] : 0;
+
+    const upTo = Number.isInteger(store.summarizedUpTo) ? store.summarizedUpTo : -1;
+    const toShow = [];
+    for (let i = boundary; i < chat.length; i++) if (chat[i]?.extra?.sc_ghosted) toShow.push(i);
+    // Healthy chat: summaries end before the verbatim window and nothing in it is hidden.
+    if (upTo < boundary && !toShow.length) return 0;
+
+    // Drop only summaries that lie fully inside the verbatim window. Summaries that straddle the
+    // boundary are kept (a little overlap is harmless; losing older events is not). Promoted,
+    // deeper-layer summaries are left alone.
+    const layer0 = Array.isArray(store.layers[0]) ? store.layers[0] : [];
+    const kept = layer0.filter(sn => !sn?.turnRange || sn.turnRange[0] < boundary);
+    const dropped = layer0.length - kept.length;
+    if (store.layers[0]) store.layers[0] = kept;
+    store.summarizedUpTo = Math.min(upTo, boundary - 1);
+    store.ghostedIndices = (store.ghostedIndices ?? []).filter(i => i < boundary && i < chat.length);
+
+    for (const i of toShow) delete chat[i].extra.sc_ghosted;
+    // Unhide in contiguous runs so user-hidden messages in between are not touched.
+    let runStart = null, prev = null;
+    const runs = [];
+    for (const i of toShow) {
+        if (runStart === null) { runStart = i; prev = i; continue; }
+        if (i === prev + 1) { prev = i; continue; }
+        runs.push([runStart, prev]); runStart = i; prev = i;
+    }
+    if (runStart !== null) runs.push([runStart, prev]);
+    for (const [a, b] of runs) {
+        try { await c.executeSlashCommandsWithOptions(a === b ? `/unhide ${a}` : `/unhide ${a}-${b}`, { showOutput: false }); }
+        catch (err) { console.warn(LOG, 'unhide failed', err); }
+    }
+
+    await c.saveMetadata?.();
+    await c.saveChat();
+    if (!quiet && (toShow.length || dropped)) {
+        toast('info', `Summaryception repaired: ${toShow.length} recent message${toShow.length === 1 ? '' : 's'} visible to the model again${dropped ? `, ${dropped} stale summar${dropped === 1 ? 'y' : 'ies'} removed` : ''}.`);
+    }
+    return toShow.length;
+}
+
 async function cutBelow(id) {
     const c = ctx();
     const chat = c.chat;
@@ -974,8 +1040,9 @@ async function cutBelow(id) {
     if (c.chatMetadata) c.chatMetadata.tainted = true;
     await c.saveChat();
     await c.eventSource.emit(c.event_types.MESSAGE_DELETED, chat.length);
-    // Reloading the chat fires CHAT_CHANGED: Summaryception then drops summaries of the deleted
-    // turns and CharMemory moves its extraction pointer back.
+    // Restore Summaryception's verbatim window (otherwise the last messages stay hidden).
+    await repairSummaryception({ quiet: true });
+    // Reloading the chat fires CHAT_CHANGED: CharMemory moves its extraction pointer back.
     await c.reloadCurrentChat();
 
     toast('success', `Deleted ${count} message${count === 1 ? '' : 's'}.`);
