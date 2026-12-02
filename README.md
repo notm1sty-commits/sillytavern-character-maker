@@ -55,3 +55,8 @@ If the model reasons before answering, keep **Max response tokens** high (8000 o
 5. Click **Apply** (or **Use this** on any earlier version).
 
 Requires SillyTavern 1.13+ with the Connection Manager extension enabled (it is built in).
+
+### ✂️ Delete everything below
+
+- A ✂️ button in the message menu (⋯): deletes all messages **below** the chosen one. The chosen message stays. You get a confirmation with the count first.
+- Afterwards the chat is reloaded, so Summaryception drops summaries of the deleted turns and CharMemory moves its extraction pointer back. Memories CharMemory already extracted stay; remove the newest blocks in its memory manager if they describe the deleted part.

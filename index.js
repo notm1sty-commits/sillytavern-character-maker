@@ -901,9 +901,17 @@ function initTranslation() {
     const c = ctx();
     const { eventSource, event_types: E } = c;
     addTranslateButtons();
+    addCutButtons();
     addInputMenuItem();
 
     document.addEventListener('click', e => {
+        const cutBtn = e.target.closest?.('.cm-cut-below');
+        if (cutBtn) {
+            e.preventDefault(); e.stopPropagation();
+            const mid = cutBtn.closest('.mes')?.getAttribute('mesid');
+            if (mid !== null && mid !== undefined) cutBelow(Number(mid));
+            return;
+        }
         const btn = e.target.closest?.('.cm-mes-translate');
         if (!btn) return;
         e.preventDefault(); e.stopPropagation();
@@ -912,7 +920,7 @@ function initTranslation() {
     }, true);
 
     const mode = () => settings().autoMode;
-    eventSource.on(E.CHAT_CHANGED, () => setTimeout(addTranslateButtons, 50));
+    eventSource.on(E.CHAT_CHANGED, () => setTimeout(() => { addTranslateButtons(); addCutButtons(); }, 50));
     eventSource.on(E.CHARACTER_MESSAGE_RENDERED, async id => {
         if (mode() === 'responses' || mode() === 'both') await toggleMessageTranslation(Number(id), { force: true });
     });
@@ -933,6 +941,52 @@ function initTranslation() {
             else await ctx().saveChat();
         }
     });
+}
+
+// --------------------------------------------------------------------------------------------
+// Delete everything below a message
+// --------------------------------------------------------------------------------------------
+
+const CUT_HTML = '<div title="Delete all messages below this one (Character Maker)" class="mes_button cm-cut-below fa-solid fa-scissors"></div>';
+
+function addCutButtons() {
+    for (const box of document.querySelectorAll('#message_template .extraMesButtons, #chat .mes .extraMesButtons')) {
+        if (box.querySelector('.cm-cut-below')) continue;
+        box.insertAdjacentHTML('beforeend', CUT_HTML);
+    }
+}
+
+async function cutBelow(id) {
+    const c = ctx();
+    const chat = c.chat;
+    if (!Array.isArray(chat) || !chat[id]) return;
+    const stop = document.getElementById('mes_stop');
+    if (stop && getComputedStyle(stop).display !== 'none') {
+        return toast('warning', 'Wait until the generation finishes.');
+    }
+    const count = chat.length - 1 - id;
+    if (count <= 0) return toast('info', 'There are no messages below this one.');
+    const ok = await askConfirm(`Delete ${count} message${count === 1 ? '' : 's'} below this one?`, 'This cannot be undone. The selected message stays.');
+    if (!ok) return;
+
+    const keptDate = chat[id]?.send_date;
+    chat.length = id + 1; // same truncation SillyTavern's own "Delete messages" mode does
+    if (c.chatMetadata) c.chatMetadata.tainted = true;
+    await c.saveChat();
+    await c.eventSource.emit(c.event_types.MESSAGE_DELETED, chat.length);
+    // Reloading the chat fires CHAT_CHANGED: Summaryception then drops summaries of the deleted
+    // turns and CharMemory moves its extraction pointer back.
+    await c.reloadCurrentChat();
+
+    toast('success', `Deleted ${count} message${count === 1 ? '' : 's'}.`);
+    const hasCharMemory = !!document.querySelector('.charMemory_settings');
+    if (hasCharMemory) {
+        toastr.info(
+            `CharMemory keeps memories that were already extracted. If some of them describe the deleted part, remove the newest blocks${keptDate ? ` (made after ${keptDate})` : ''} in CharMemory's memory manager.`,
+            'Character Maker',
+            { timeOut: 12000 },
+        );
+    }
 }
 
 // --------------------------------------------------------------------------------------------
