@@ -60,3 +60,12 @@ Requires SillyTavern 1.13+ with the Connection Manager extension enabled (it is 
 
 - A ✂️ button in the message menu (⋯): deletes all messages **below** the chosen one. The chosen message stays. You get a confirmation with the count first.
 - Afterwards Summaryception's verbatim window is restored: the newest turns become visible to the model again, and summaries that fall inside that window are dropped. The chat is then reloaded, so CharMemory moves its extraction pointer back. The same repair also runs automatically when you open a chat or delete messages in any other way; it does nothing on healthy chats. Memories CharMemory already extracted stay; remove the newest blocks in its memory manager if they describe the deleted part.
+
+### 🖼️ Scene images (ComfyUI or any Image Generation source)
+
+- A 🖼️ button on every message (and **Illustrate scene** in the wand menu).
+- An LLM reads your persona, the character card(s), a few previous messages and the chosen message. It writes a prompt for **that moment** as booru tags (or plain sentences for FLUX-like models), with a rating tag and scene-specific negatives.
+- The prompt goes through SillyTavern's own **Image Generation** (`/sd`), so it uses whatever source you set up there (ComfyUI with your workflow, etc.). The picture is attached to the message; press 🖼️ again to add another one to its gallery.
+- Options: the image model family (Illustrious/NoobAI, Pony, generic SDXL, natural language), the quality prefix and base negative for it, **Allow NSFW**, **review the prompt before generating**, and how many messages of context to use.
+- Hard limits in the default template: all characters are adults, nothing that suggests minors, no sexual content between humans and non-anthropomorphic animals.
+- Set up Extensions → Image Generation first: source *ComfyUI*, its URL and a workflow. Leave the free-mode "LLM-extend" option off.

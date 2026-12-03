@@ -486,3 +486,17 @@
         max-height: 45vh !important;
     }
 }
+
+/* ---------- scene images */
+
+.cm-scene-review .cm-log textarea {
+    margin: 0 !important;
+    resize: vertical;
+}
+
+.cm-settings .checkbox_label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: normal;
+}

@@ -104,6 +104,15 @@ const DEFAULTS = {
     imgStyle: 'auto',
     imgAspect: '2:3',
     imgPrompt: '',
+    // scene images
+    sceneProfileId: '',
+    sceneStyle: 'illustrious',
+    sceneNsfw: true,
+    sceneReview: false,
+    sceneHistory: 6,
+    scenePrompt: '',
+    scenePrefix: null, // null = style default
+    sceneNegative: null, // null = style default
 };
 
 const DEFAULT_TRANSLATE_PROMPT = `You are a professional literary translator of roleplay fiction. Translate the user's text into {{language}}.
@@ -902,9 +911,17 @@ function initTranslation() {
     const { eventSource, event_types: E } = c;
     addTranslateButtons();
     addCutButtons();
+    addSceneButtons();
     addInputMenuItem();
 
     document.addEventListener('click', e => {
+        const sceneBtn = e.target.closest?.('.cm-scene-btn');
+        if (sceneBtn) {
+            e.preventDefault(); e.stopPropagation();
+            const sid = sceneBtn.closest('.mes')?.getAttribute('mesid');
+            if (sid !== null && sid !== undefined) illustrateMessage(Number(sid));
+            return;
+        }
         const cutBtn = e.target.closest?.('.cm-cut-below');
         if (cutBtn) {
             e.preventDefault(); e.stopPropagation();
@@ -920,7 +937,7 @@ function initTranslation() {
     }, true);
 
     const mode = () => settings().autoMode;
-    eventSource.on(E.CHAT_CHANGED, () => setTimeout(() => { addTranslateButtons(); addCutButtons(); }, 50));
+    eventSource.on(E.CHAT_CHANGED, () => setTimeout(() => { addTranslateButtons(); addCutButtons(); addSceneButtons(); }, 50));
     // Fix chats left broken by earlier deletions (runs after Summaryception's own checks; no-op on healthy chats).
     eventSource.on(E.CHAT_CHANGED, () => setTimeout(() => { repairSummaryception().catch(err => console.warn(LOG, err)); }, 2500));
     eventSource.on(E.MESSAGE_DELETED, () => setTimeout(() => { repairSummaryception().catch(err => console.warn(LOG, err)); }, 500));
@@ -1359,6 +1376,255 @@ function addAvatarButtons() {
 }
 
 // --------------------------------------------------------------------------------------------
+// Scene images: LLM writes a tag prompt for the current moment → SillyTavern's Image Generation
+// (ComfyUI or any other configured source) → the picture is attached to the message.
+// --------------------------------------------------------------------------------------------
+
+const SCENE_STYLES = {
+    illustrious: {
+        label: 'Illustrious / NoobAI (booru tags)',
+        format: 'tags',
+        ratings: 'general, sensitive, questionable, explicit',
+        prefix: 'masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest',
+        negative: 'worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, extra limbs, fused fingers, watermark, signature, text, logo, jpeg artifacts, blurry, child, loli, shota, aged down',
+    },
+    pony: {
+        label: 'Pony Diffusion (score tags)',
+        format: 'tags',
+        ratings: 'rating_safe, rating_questionable, rating_explicit',
+        prefix: 'score_9, score_8_up, score_7_up, score_6_up',
+        negative: 'score_4, score_5, score_6, worst quality, low quality, bad anatomy, bad hands, extra digits, extra limbs, watermark, signature, text, jpeg artifacts, blurry, child, loli, shota, young',
+    },
+    booru: {
+        label: 'Generic SDXL (booru tags)',
+        format: 'tags',
+        ratings: 'safe, questionable, explicit',
+        prefix: 'masterpiece, best quality, highly detailed',
+        negative: 'worst quality, low quality, bad anatomy, bad hands, extra limbs, watermark, signature, text, blurry, child, loli, shota',
+    },
+    natural: {
+        label: 'Natural language (FLUX, Qwen-Image…)',
+        format: 'natural',
+        ratings: '',
+        prefix: 'high quality, detailed',
+        negative: 'low quality, blurry, bad anatomy, extra limbs, watermark, text, child',
+    },
+};
+
+const DEFAULT_SCENE_PROMPT = `You turn the current moment of a roleplay into ONE prompt for an image generation model.
+
+Output EXACTLY two lines in this format and nothing else:
+POSITIVE: ...
+NEGATIVE: ...
+
+What to depict:
+- The moment described in the TARGET message. Use the earlier messages only to know where everyone is, what they wear and what is going on.
+- Appearance comes from the character card for {{char}} and from the persona for {{user}}. Include {{user}} only if they are physically present in that moment.
+
+{{format}}
+
+Content:
+- {{nsfw}}
+- Hard rules: every character is an adult — include the tag "adult" (and "mature" if it fits). Never use anything that suggests a minor (child, loli, shota, young-looking, aged down, school-age). If any character in the moment is a minor or childlike, keep the image completely non-sexual and safe. Never depict sexual content between a human and a non-anthropomorphic (feral) animal.
+- NEGATIVE: only scene-specific things to avoid (e.g. "extra person", "human" for an anthro scene), at most 15 items. General quality negatives are added automatically.
+- Never write character names, explanations or anything outside the two lines.`;
+
+const SCENE_FORMAT_TAGS = `Format of POSITIVE: comma-separated Danbooru/e621-style tags only (lowercase, no sentences), 35–80 tags, most important first:
+- first exactly one rating tag from: {{ratings}} — matching the moment;
+- character count and composition (solo, duo, 1girl, 1boy, 2boys, 1girl 1boy, group...);
+- species and body type (human, anthro, feral, kemono, the species, size difference...);
+- for each character: hair or fur color/pattern and style, eye color, build, distinctive features;
+- clothing — or exactly what is removed / nude;
+- pose, action and the interaction between characters, facial expression;
+- location / background, lighting, time of day;
+- camera framing and angle (close-up, cowboy shot, full body, from above, from behind, pov...).`;
+
+const SCENE_FORMAT_NATURAL = `Format of POSITIVE: one detailed English paragraph (60–150 words) in plain descriptive sentences: who is in the image, their species/body, appearance, clothing (or nudity), pose, action and interaction, expression, setting, lighting, camera framing. Start with the art style.`;
+
+const SCENE_NSFW_ON = 'NSFW is allowed. If the moment is sexual or involves nudity, describe it explicitly and accurately (nudity, genitals, sex acts, position, fluids) and use the explicit rating. If the moment is not sexual, do not add sexual content.';
+const SCENE_NSFW_OFF = 'Keep the image safe for work: no nudity or sexual content. If the moment is sexual, depict a tasteful non-explicit version of it (embrace, kiss, clothed, implied).';
+
+function sceneStyle() {
+    const s = settings();
+    return SCENE_STYLES[s.sceneStyle] ?? SCENE_STYLES.illustrious;
+}
+
+function scenePrefix() {
+    const s = settings();
+    return (s.scenePrefix ?? sceneStyle().prefix).trim();
+}
+
+function sceneNegative() {
+    const s = settings();
+    return (s.sceneNegative ?? sceneStyle().negative).trim();
+}
+
+function sceneSystemPrompt() {
+    const s = settings();
+    const st = sceneStyle();
+    const tpl = (s.scenePrompt && s.scenePrompt.trim()) ? s.scenePrompt : DEFAULT_SCENE_PROMPT;
+    const format = (st.format === 'natural' ? SCENE_FORMAT_NATURAL : SCENE_FORMAT_TAGS).replaceAll('{{ratings}}', st.ratings);
+    return ctx().substituteParams(tpl
+        .replaceAll('{{format}}', format)
+        .replaceAll('{{nsfw}}', s.sceneNsfw ? SCENE_NSFW_ON : SCENE_NSFW_OFF)
+        .replaceAll('{{ratings}}', st.ratings));
+}
+
+function sceneContext(targetId) {
+    const c = ctx();
+    const s = settings();
+    const parts = [];
+    const persona = (c.powerUserSettings?.persona_description ?? '').trim();
+    parts.push(`<user_persona name="${c.name1}">\n${clip(c.substituteParams(persona), 3000) || '(no description)'}\n</user_persona>`);
+
+    let chars = [];
+    if (c.groupId) {
+        const group = c.groups?.find(g => g.id == c.groupId);
+        chars = (group?.members ?? []).map(m => c.characters.find(ch => ch.avatar === m)).filter(Boolean);
+    } else if (c.characters?.[c.characterId]) {
+        chars = [c.characters[c.characterId]];
+    }
+    for (const ch of chars) {
+        const d = ch.data ?? {};
+        parts.push(`<character name="${ch.name}">\n${clip(c.substituteParams(d.description ?? ch.description ?? ''), 4000)}\n</character>`);
+    }
+
+    const msgs = [];
+    for (let i = Math.max(0, targetId - Math.max(1, Number(s.sceneHistory) || 6)); i < targetId; i++) {
+        const m = c.chat[i];
+        if (m && !m.is_system && m.mes?.trim()) msgs.push(`${m.is_user ? c.name1 : m.name}: ${clip(m.mes, 1500)}`);
+    }
+    if (msgs.length) parts.push(`<earlier_messages>\n${msgs.join('\n\n')}\n</earlier_messages>`);
+    const t = c.chat[targetId];
+    parts.push(`<target_message>\n${t.is_user ? c.name1 : t.name}: ${clip(t.mes, 4000)}\n</target_message>`);
+    parts.push('Write the two lines now.');
+    return parts.join('\n\n');
+}
+
+function clip(text, max) {
+    const t = String(text ?? '').trim();
+    return t.length > max ? t.slice(0, max) + '\n[...]' : t;
+}
+
+function parseScenePrompt(text) {
+    const out = cleanOutput(text);
+    const pos = out.match(/^\s*POSITIVE\s*:\s*([\s\S]*?)(?:^\s*NEGATIVE\s*:|$(?![\s\S]))/im);
+    const neg = out.match(/^\s*NEGATIVE\s*:\s*([\s\S]*)$/im);
+    let positive = (pos ? pos[1] : out.replace(/^\s*NEGATIVE\s*:[\s\S]*$/im, '')).trim();
+    let negative = (neg ? neg[1] : '').trim();
+    const tidy = t => t.replace(/\s*\n+\s*/g, ', ').replace(/,\s*,+/g, ',').replace(/^[,\s]+|[,\s]+$/g, '');
+    return { positive: tidy(positive), negative: tidy(negative) };
+}
+
+/** Text that is safe to pass as a slash-command argument. */
+function slashSafe(t) {
+    return String(t).replace(/\|/g, ',').replace(/\{\{|\}\}/g, '').replace(/"/g, "'").trim();
+}
+
+const sceneBusy = new Set();
+
+function setSceneBusy(id, busy) {
+    for (const b of document.querySelectorAll(`#chat .mes[mesid="${id}"] .cm-scene-btn`)) {
+        b.classList.toggle('fa-image', !busy);
+        b.classList.toggle('fa-hourglass-half', busy);
+        b.classList.toggle('fa-fade', busy);
+    }
+}
+
+async function reviewScenePrompt(positive, negative) {
+    return new Promise(resolve => {
+        const posTa = el('textarea', { class: 'text_pole', rows: '7' }); posTa.value = positive;
+        const negTa = el('textarea', { class: 'text_pole', rows: '3' }); negTa.value = negative;
+        const finish = v => { root.close(); root.remove(); resolve(v); };
+        const dialog = el('div', { class: 'cm-dialog cm-scene-review' },
+            el('div', { class: 'cm-header' }, el('div', { class: 'cm-title' }, el('i', { class: 'fa-solid fa-image' }), ' Scene prompt'),
+                el('div', { class: 'cm-icon-btn fa-solid fa-xmark', onclick: () => finish(null) })),
+            el('div', { class: 'cm-log' },
+                el('b', { text: 'Positive' }), posTa,
+                el('b', { text: 'Negative (added to the default negatives)' }), negTa),
+            el('div', { class: 'cm-footer' }, el('div', {}),
+                el('div', { class: 'cm-footer-btns' },
+                    el('div', { class: 'menu_button', onclick: () => finish(null) }, 'Cancel'),
+                    el('div', { class: 'menu_button cm-apply', onclick: () => finish({ positive: posTa.value.trim(), negative: negTa.value.trim() }) },
+                        el('i', { class: 'fa-solid fa-image' }), ' Generate'))));
+        const root = el('dialog', { class: 'cm-overlay' }, dialog);
+        root.addEventListener('cancel', e => { e.preventDefault(); finish(null); });
+        document.body.append(root);
+        root.showModal();
+    });
+}
+
+/** Illustrate the given message (or the last character message). */
+async function illustrateMessage(id) {
+    const c = ctx();
+    if (id === undefined || id === null) {
+        for (let i = c.chat.length - 1; i >= 0; i--) if (!c.chat[i]?.is_system && c.chat[i]?.mes?.trim()) { id = i; break; }
+    }
+    const message = c.chat?.[id];
+    if (!message) return toast('warning', 'Nothing to illustrate yet.');
+    if (sceneBusy.has(id)) return;
+    sceneBusy.add(id);
+    setSceneBusy(id, true);
+    try {
+        const s = settings();
+        const raw = await callModel([
+            { role: 'system', content: sceneSystemPrompt() },
+            { role: 'user', content: sceneContext(id) },
+        ], null, null, 2500, s.sceneProfileId || s.profileId);
+        let { positive, negative } = parseScenePrompt(raw);
+        if (!positive) throw new Error('The model did not return a prompt.');
+        if (s.sceneReview) {
+            const edited = await reviewScenePrompt(positive, negative);
+            if (!edited) return;
+            ({ positive, negative } = edited);
+        }
+        const fullPositive = [scenePrefix(), positive].filter(Boolean).join(', ');
+        const fullNegative = [sceneNegative(), negative].filter(Boolean).join(', ');
+
+        const cmd = `/sd quiet=true extend=false edit=false negative="${slashSafe(fullNegative)}" ${slashSafe(fullPositive)}`;
+        const result = await c.executeSlashCommandsWithOptions(cmd, { showOutput: false, handleParserErrors: true });
+        const url = String(result?.pipe ?? '').trim();
+        if (!url) throw new Error('Image generation failed. Check Extensions → Image Generation (source, ComfyUI address and workflow) and the ComfyUI console.');
+
+        if (c.chat[id] !== message) return; // the chat changed meanwhile
+        if (typeof message.extra !== 'object' || !message.extra) message.extra = {};
+        if (!Array.isArray(message.extra.media)) message.extra.media = [];
+        if (!message.extra.media.length && !message.extra.media_display) message.extra.media_display = 'gallery';
+        message.extra.inline_image = !(message.extra.media.length && !message.extra.inline_image);
+        message.extra.media.push({ url, type: 'image', title: fullPositive, generation_type: 6, negative: fullNegative, source: 'generated' });
+        message.extra.media_index = message.extra.media.length - 1;
+        const $mes = window.jQuery(`#chat .mes[mesid="${id}"]`);
+        if (typeof c.appendMediaToMessage === 'function' && $mes.length) c.appendMediaToMessage(message, $mes, 'keep');
+        else c.updateMessageBlock(Number(id), message);
+        await c.saveChat();
+    } catch (err) {
+        console.error(LOG, err);
+        toast('error', err?.message || String(err));
+    } finally {
+        sceneBusy.delete(id);
+        setSceneBusy(id, false);
+    }
+}
+
+const SCENE_HTML = '<div title="Illustrate this moment (Character Maker)" class="mes_button cm-scene-btn fa-solid fa-image"></div>';
+
+function addSceneButtons() {
+    for (const box of document.querySelectorAll('#message_template .mes_buttons, #chat .mes .mes_buttons')) {
+        if (box.querySelector('.cm-scene-btn')) continue;
+        const ref = box.querySelector('.cm-mes-translate') ?? box.querySelector('.mes_edit');
+        if (ref) ref.insertAdjacentHTML('beforebegin', SCENE_HTML);
+        else box.insertAdjacentHTML('beforeend', SCENE_HTML);
+    }
+    const menu = document.getElementById('extensionsMenu');
+    if (menu && !document.getElementById('cm_scene_menu')) {
+        const item = el('div', { id: 'cm_scene_menu', class: 'list-group-item flex-container flexGap5 interactable', tabindex: '0', title: 'Illustrate the last message' },
+            el('i', { class: 'fa-solid fa-image extensionsMenuExtensionButton' }), el('span', { text: 'Illustrate scene' }));
+        item.addEventListener('click', () => illustrateMessage());
+        menu.append(item);
+    }
+}
+
+// --------------------------------------------------------------------------------------------
 // Settings panel
 // --------------------------------------------------------------------------------------------
 
@@ -1448,6 +1714,40 @@ function buildSettingsPanel() {
     const iReset = el('div', { class: 'menu_button cm-small', onclick: () => { s.imgPrompt = ''; iTa.value = DEFAULT_IMG_PROMPT; save(); } },
         el('i', { class: 'fa-solid fa-rotate-left' }), ' Reset');
 
+    const scProfileSel = el('select', { class: 'text_pole' });
+    const fillScProfiles = () => {
+        scProfileSel.replaceChildren(el('option', { value: '', text: '— same as editor profile —' }),
+            ...profiles().map(p => el('option', { value: p.id, text: `${p.name}${p.model ? ` (${p.model})` : ''}` })));
+        scProfileSel.value = s.sceneProfileId || '';
+    };
+    fillScProfiles();
+    scProfileSel.addEventListener('focus', fillScProfiles);
+    scProfileSel.addEventListener('change', () => { s.sceneProfileId = scProfileSel.value; save(); });
+
+    const scPrefix = el('textarea', { class: 'text_pole textarea_compact', rows: '2' });
+    const scNeg = el('textarea', { class: 'text_pole textarea_compact', rows: '3' });
+    const fillStyleTexts = () => { scPrefix.value = scenePrefix(); scNeg.value = sceneNegative(); };
+    const scStyleSel = el('select', { class: 'text_pole' }, ...Object.entries(SCENE_STYLES).map(([k, v]) => el('option', { value: k, text: v.label })));
+    scStyleSel.value = s.sceneStyle in SCENE_STYLES ? s.sceneStyle : 'illustrious';
+    scStyleSel.addEventListener('change', () => { s.sceneStyle = scStyleSel.value; s.scenePrefix = null; s.sceneNegative = null; fillStyleTexts(); save(); });
+    scPrefix.addEventListener('input', () => { s.scenePrefix = scPrefix.value === sceneStyle().prefix ? null : scPrefix.value; save(); });
+    scNeg.addEventListener('input', () => { s.sceneNegative = scNeg.value === sceneStyle().negative ? null : scNeg.value; save(); });
+    const scPrefixReset = el('div', { class: 'menu_button cm-small', onclick: () => { s.scenePrefix = null; fillStyleTexts(); save(); } }, el('i', { class: 'fa-solid fa-rotate-left' }), ' Reset');
+    const scNegReset = el('div', { class: 'menu_button cm-small', onclick: () => { s.sceneNegative = null; fillStyleTexts(); save(); } }, el('i', { class: 'fa-solid fa-rotate-left' }), ' Reset');
+    fillStyleTexts();
+
+    const scNsfw = el('input', { type: 'checkbox', ...(s.sceneNsfw ? { checked: true } : {}) });
+    scNsfw.addEventListener('change', () => { s.sceneNsfw = scNsfw.checked; save(); });
+    const scReview = el('input', { type: 'checkbox', ...(s.sceneReview ? { checked: true } : {}) });
+    scReview.addEventListener('change', () => { s.sceneReview = scReview.checked; save(); });
+    const scHist = el('input', { type: 'number', class: 'text_pole', min: '0', max: '40', value: String(s.sceneHistory) });
+    scHist.addEventListener('change', () => { s.sceneHistory = Math.max(0, Math.min(40, Number(scHist.value) || 0)); scHist.value = s.sceneHistory; save(); });
+
+    const scTpl = el('textarea', { class: 'text_pole textarea_compact', rows: '8' });
+    scTpl.value = (s.scenePrompt && s.scenePrompt.trim()) ? s.scenePrompt : DEFAULT_SCENE_PROMPT;
+    scTpl.addEventListener('input', () => { s.scenePrompt = scTpl.value === DEFAULT_SCENE_PROMPT ? '' : scTpl.value; save(); });
+    const scTplReset = el('div', { class: 'menu_button cm-small', onclick: () => { s.scenePrompt = ''; scTpl.value = DEFAULT_SCENE_PROMPT; save(); } }, el('i', { class: 'fa-solid fa-rotate-left' }), ' Reset');
+
     const panel = el('div', { id: 'cm-settings', class: 'cm-settings' },
         el('div', { class: 'inline-drawer' },
             el('div', { class: 'inline-drawer-toggle inline-drawer-header' },
@@ -1477,6 +1777,18 @@ function buildSettingsPanel() {
                 el('small', { class: 'cm-muted', text: 'The 🎨 button next to the character avatar buttons and in Persona Management. Image model, style and format are chosen in the window. The prompt is written by the editor profile.' }),
                 el('div', { class: 'cm-row' }, el('label', { text: 'Avatar prompt template' }), iReset), iTa,
                 el('small', { class: 'cm-muted', text: '{{style}} is replaced with the chosen style.' }),
+                el('hr'),
+                el('b', { text: '🖼️ Scene images' }),
+                el('small', { class: 'cm-muted', text: 'The 🖼️ button on a message (and "Illustrate scene" in the wand menu): an LLM writes a tag prompt for that moment, SillyTavern\'s Image Generation (e.g. ComfyUI) draws it, and the picture is attached to the message. Set up the source in Extensions → Image Generation first.' }),
+                el('label', { text: 'Prompt profile' }), scProfileSel,
+                el('label', { text: 'Image model family' }), scStyleSel,
+                el('label', { class: 'checkbox_label' }, scNsfw, el('span', { text: ' Allow NSFW (explicit when the scene is explicit)' })),
+                el('label', { class: 'checkbox_label' }, scReview, el('span', { text: ' Let me review/edit the prompt before generating' })),
+                el('label', { text: 'Messages of context' }), scHist,
+                el('div', { class: 'cm-row' }, el('label', { text: 'Quality prefix (positive)' }), scPrefixReset), scPrefix,
+                el('div', { class: 'cm-row' }, el('label', { text: 'Base negative' }), scNegReset), scNeg,
+                el('div', { class: 'cm-row' }, el('label', { text: 'Scene prompt template' }), scTplReset), scTpl,
+                el('small', { class: 'cm-muted', text: '{{format}}, {{nsfw}} and {{ratings}} are filled in from the options above.' }),
             )));
     container.append(panel);
 }
